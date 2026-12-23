@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GP Connect for COSMIC
+Comment=Connect to a GlobalProtect VPN
+Exec=/usr/bin/globalprotect-cosmic
+Icon=io.github.gumbarros.GlobalProtectCosmic
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=VPN;GlobalProtect;gpclient;

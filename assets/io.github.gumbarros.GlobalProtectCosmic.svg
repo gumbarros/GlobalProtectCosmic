@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="shield" x2="0" y2="1">
+      <stop stop-color="#38c8bc"/>
+      <stop offset="1" stop-color="#1760a4"/>
+    </linearGradient>
+  </defs>
+  <path fill="#153e65" d="M64 10Q85 25 112 28V60Q112 99 64 122Q16 99 16 60V28Q43 25 64 10Z"/>
+  <path fill="url(#shield)" d="M64 6Q85 21 112 24V56Q112 95 64 118Q16 95 16 56V24Q43 21 64 6Z"/>
+  <g fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round">
+    <circle cx="64" cy="60" r="29"/>
+    <ellipse cx="64" cy="60" rx="13" ry="29"/>
+    <path d="M35 60H93"/>
+  </g>
+</svg>
