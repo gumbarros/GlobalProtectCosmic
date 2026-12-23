@@ -45,6 +45,7 @@ enum Msg {
     Tray(tray::Event),
     ToggleTray(bool),
     Input(terminal::Input),
+    ToggleConsole,
     Cancel,
     Show(Page),
     Server(String),
@@ -69,6 +70,8 @@ struct Connect {
     saved: Vec<Profile>,
     since: Option<Instant>,
     pending: Option<(terminal::Terminal, bool)>,
+    expanded: bool,
+    failed_output: Option<String>,
     notice: String,
     can_save: bool,
     tray_enabled: bool,
@@ -142,7 +145,7 @@ impl Connect {
                 if !connect || self.profile.valid() {
                     self.start(connect)
                 }
-                return self.show_window();
+                return app::Task::batch([self.show_window(), focus_console()]);
             }
         }
         app::Task::none()
@@ -165,6 +168,9 @@ impl Connect {
                 "VPN connection ended.".into()
             };
         }
+        self.poll_command(online);
+    }
+    fn poll_command(&mut self, online: bool) {
         if let Some((terminal, connecting)) = &mut self.pending {
             match terminal.poll() {
                 Ok(None) => {
@@ -184,14 +190,13 @@ impl Connect {
                     } else {
                         "Disconnect failed."
                     };
-                    let log = terminal.transcript();
-                    let lines: Vec<_> = log.lines().collect();
-                    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-                    self.notice = format!("{summary}\n{tail}");
+                    self.failed_output = Some(terminal.transcript());
+                    self.notice = summary.into();
+                    self.pending = None;
+                    return;
                 }
                 Err(e) => {
-                    self.notice = format!("Terminal error. {e}");
-                    self.cancel();
+                    self.fail(format!("Terminal error. {e}"));
                     return;
                 }
             }
@@ -213,6 +218,11 @@ impl Connect {
             }
             self.pending = None;
         }
+    }
+    fn fail(&mut self, notice: String) {
+        self.failed_output = self.pending.as_ref().map(|(term, _)| term.transcript());
+        self.notice = notice;
+        self.cancel();
     }
     fn cancel(&mut self) {
         if let Some((terminal, _)) = self.pending.take() {
@@ -247,22 +257,30 @@ impl Connect {
             None => term.page(next),
         };
         if let Err(e) = result {
-            self.cancel();
-            self.notice = format!("Could not send gateway choice. {e}");
+            self.fail(format!("Could not send gateway choice. {e}"));
         } else if let Some(g) = selected {
             self.profile.gateway = g.address;
             self.save_profile();
         }
     }
+    fn begin(&mut self, child: terminal::Terminal, connect: bool) {
+        self.page = Page::Home;
+        self.expanded = true;
+        self.pending = Some((child, connect));
+    }
+    fn has_console(&self) -> bool {
+        self.pending.is_some() || self.failed_output.is_some()
+    }
     fn start(&mut self, connect: bool) {
         if self.pending.is_some() || connect == self.since.is_some() {
             return;
         }
+        self.failed_output = None;
         self.notice.clear();
         self.profile.server = self.profile.server.trim().into();
         match vpn::launch(connect.then_some(&self.profile)) {
             Ok(child) => {
-                self.pending = Some((child, connect));
+                self.begin(child, connect);
                 if connect {
                     self.save_profile();
                 }
@@ -301,6 +319,8 @@ impl cosmic::Application for Connect {
             saved,
             since: vpn::active().then(Instant::now),
             pending: None,
+            expanded: false,
+            failed_output: None,
             can_save,
             tray_enabled: vpn::show_tray(),
             tray_tx: None,
@@ -325,14 +345,29 @@ impl cosmic::Application for Connect {
         if self.tray_enabled {
             subs.push(tray::subscription().map(Msg::Tray));
         }
-        let interval = if let Some((term, _)) = &self.pending {
-            if term.menu.is_none() && self.core.main_window_id().is_some() {
+        if self.has_console() && self.page == Page::Home && self.core.main_window_id().is_some() {
+            let interactive =
+                self.expanded && self.pending.as_ref().is_some_and(|(t, _)| t.menu.is_none());
+            if interactive {
                 subs.push(
                     iced::keyboard::listen()
                         .filter_map(terminal::Input::key)
                         .map(Msg::Input),
                 );
             }
+            subs.push(iced::keyboard::listen().filter_map(|event| {
+                use iced::keyboard::{Event, Key, key::Named};
+                match event {
+                    Event::KeyPressed {
+                        key: Key::Named(Named::F6),
+                        repeat: false,
+                        ..
+                    } => Some(Msg::ToggleConsole),
+                    _ => None,
+                }
+            }));
+        }
+        let interval = if self.pending.is_some() {
             Duration::from_millis(50)
         } else {
             Duration::from_secs(1)
@@ -359,6 +394,36 @@ impl cosmic::Application for Connect {
                     }
                 }
             }
+            Msg::Tray(event) => {
+                let task = self.tray_event(event);
+                self.sync_tray();
+                return task;
+            }
+            Msg::Tick => self.refresh(),
+            Msg::ToggleConsole => {
+                if self.has_console() {
+                    self.expanded = !self.expanded;
+                    if self.expanded && self.pending.is_some() {
+                        return focus_console();
+                    }
+                }
+            }
+            Msg::Cancel => self.cancel(),
+            Msg::Input(input) => {
+                if self.expanded
+                    && self.core.main_window_id().is_some()
+                    && let Some((terminal, _)) = &mut self.pending
+                    && let Err(e) = terminal.send(input)
+                {
+                    self.fail(format!("Could not write to terminal. {e}"));
+                }
+            }
+            Msg::Choose(i) => {
+                self.gateway_action(Some(i), false);
+                return focus_console();
+            }
+            Msg::More(next) => self.gateway_action(None, next),
+            _ if self.pending.is_some() => return app::Task::none(),
             Msg::ToggleTray(enabled) => {
                 self.tray_enabled = enabled;
                 self.tray_tx = None;
@@ -368,24 +433,15 @@ impl cosmic::Application for Connect {
                     self.notice = "Could not save the system tray preference.".into();
                 }
             }
-            Msg::Tray(event) => {
-                let task = self.tray_event(event);
-                self.sync_tray();
-                return task;
-            }
-            Msg::Tick => self.refresh(),
-            Msg::Cancel => self.cancel(),
-            Msg::Input(input) => {
-                if let Some((terminal, _)) = &mut self.pending
-                    && let Err(e) = terminal.send(input)
-                {
-                    self.cancel();
-                    self.notice = format!("Could not write to terminal. {e}");
-                }
-            }
             Msg::Show(page) => self.page = page,
-            Msg::Connect => self.start(true),
-            Msg::Disconnect => self.start(false),
+            Msg::Connect => {
+                self.start(true);
+                return focus_console();
+            }
+            Msg::Disconnect => {
+                self.start(false);
+                return focus_console();
+            }
             Msg::Server(value) => {
                 if !self.profile.server.is_empty() && value != self.profile.server {
                     self.profile.hip = false;
@@ -400,6 +456,7 @@ impl cosmic::Application for Connect {
                         .map(|p| p.gateways.clone())
                         .unwrap_or_default();
                 }
+                self.failed_output = None;
                 self.profile.server = value;
                 self.notice.clear();
             }
@@ -420,12 +477,11 @@ impl cosmic::Application for Connect {
                         .unwrap_or_else(|| self.profile.gateway.clone()),
                 };
             }
-            Msg::Choose(i) => self.gateway_action(Some(i), false),
-            Msg::More(next) => self.gateway_action(None, next),
             Msg::Browser(b) => self.profile.browser = b,
             Msg::Hip(b) => self.profile.hip = b,
             Msg::Tcp(b) => self.profile.tcp = b,
             Msg::Select(i) => {
+                self.failed_output = None;
                 self.profile = self.saved[i].clone();
                 self.page = Page::Home;
                 self.notice.clear();
@@ -448,17 +504,12 @@ impl cosmic::Application for Connect {
 
 impl Connect {
     fn layout(&self, size: Size) -> Element<'_, Msg> {
-        if let Some((terminal, connecting)) = &self.pending {
-            if let Some(menu) = &terminal.menu {
-                return gateway_panel(menu);
-            }
-            return terminal_panel(*connecting, terminal.transcript(), size);
-        }
+        let spacing = cosmic::theme::spacing();
         let wide = self.page == Page::Home && size.width >= 600.;
         let narrow = size.width < 360.;
         let compact = size.height < 450.;
         let content = match self.page {
-            Page::Home => self.home(wide, compact, narrow),
+            Page::Home => self.home(wide, compact, narrow, size.height),
             Page::Options => self.options(narrow),
             Page::Saved => self.history(),
             Page::About => widget::column([]).spacing(18)
@@ -468,17 +519,28 @@ impl Connect {
                 .push(text::body("Status follows the gpcosmic0 tunnel. The timer starts when this window detects the tunnel."))
                 .push(text::caption(concat!("Version ", env!("CARGO_PKG_VERSION")))).into(),
         };
-        let mut layout = widget::column([]).spacing(12).width(Fill);
+        let mut layout = widget::column([]).spacing(spacing.space_xs).width(Fill);
         if self.page != Page::Home {
             layout = layout.push(button::text("‹  Back").on_press(Msg::Show(Page::Home)));
         }
         layout = layout.push(content);
-        if !self.notice.is_empty() {
+        if !self.notice.is_empty() && (self.page != Page::Home || !self.has_console()) {
             layout = layout.push(
                 text::caption(&self.notice).wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
             )
         }
-        let padding = [if compact { 8 } else { 16 }, if narrow { 12 } else { 22 }];
+        let padding = [
+            if compact {
+                spacing.space_xxs
+            } else {
+                spacing.space_s
+            },
+            if narrow {
+                spacing.space_xs
+            } else {
+                spacing.space_m
+            },
+        ];
         let page = widget::container(layout)
             .padding(padding)
             .width(Fill)
@@ -489,20 +551,37 @@ impl Connect {
             .into()
     }
 
-    fn home(&self, wide: bool, compact: bool, narrow: bool) -> Element<'_, Msg> {
+    fn home(&self, wide: bool, compact: bool, narrow: bool, height: f32) -> Element<'_, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let pending = self.pending.as_ref().map(|(_, connecting)| *connecting);
+        let compact = compact || self.has_console();
         let active = self.since.is_some();
-        let (label, art): (&str, &[u8]) = if active {
+        let (label, art): (&str, &[u8]) = if let Some(connecting) = pending {
+            (
+                if connecting {
+                    "Connecting"
+                } else {
+                    "Disconnecting"
+                },
+                include_bytes!("../assets/pending.svg"),
+            )
+        } else if active {
             ("Connected", include_bytes!("../assets/online.svg"))
         } else {
             ("Not Connected", include_bytes!("../assets/offline.svg"))
         };
         let diameter = match (wide, compact) {
             (true, false) => 144,
+            (true, true) if height < 300. => 56,
             (true, true) => 96,
-            (false, true) => 56,
+            (false, true) => 40,
             (false, false) => 108,
         };
-        let gap = if compact { 6 } else { 14 };
+        let gap = if compact {
+            spacing.space_xxs
+        } else {
+            spacing.space_s
+        };
         let shield = widget::svg(widget::svg::Handle::from_memory(art.to_vec()))
             .width(diameter)
             .height(diameter);
@@ -515,14 +594,38 @@ impl Connect {
         let mut status = widget::column([])
             .align_x(Alignment::Center)
             .spacing(gap)
-            .width(Fill)
-            .push(shield)
-            .push(title.align_x(Alignment::Center));
+            .width(Fill);
+        if compact && !wide {
+            status = status.push(
+                widget::row([])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing.space_xs)
+                    .push(shield)
+                    .push(title),
+            );
+        } else {
+            status = status.push(shield).push(title.align_x(Alignment::Center));
+        }
         let mut col = widget::column([])
             .align_x(Alignment::Center)
             .spacing(gap)
             .width(Fill);
-        if let Some(start) = self.since {
+        if pending.is_some() {
+            col = col.push(
+                text::heading(if p.server.is_empty() {
+                    "Current VPN session"
+                } else {
+                    &p.server
+                })
+                .wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
+            );
+            if p.direct || p.automatic || (!p.gateway.is_empty() && p.gateway_label() != p.server) {
+                col = col.push(
+                    text::caption(p.gateway_label())
+                        .wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
+                );
+            }
+        } else if let Some(start) = self.since {
             let s = start.elapsed().as_secs();
             status = status.push(text::body(format!(
                 "Active for  {:02}:{:02}:{:02}",
@@ -554,29 +657,6 @@ impl Connect {
                 }
             }
         } else {
-            if !p.direct {
-                let mut labels = vec!["Choose after sign-in".to_owned(), "Auto select".to_owned()];
-                labels.extend(p.gateways.iter().map(|g| g.label.clone()));
-                let selected = if p.automatic {
-                    1
-                } else if p.gateway.is_empty() {
-                    0
-                } else if let Some(i) = p.gateways.iter().position(|g| g.address == p.gateway) {
-                    i + 2
-                } else {
-                    labels.push(p.gateway.clone());
-                    labels.len() - 1
-                };
-                col = col.push(
-                    widget::row([])
-                        .align_y(Alignment::Center)
-                        .spacing(8)
-                        .push(text::heading("Gateway"))
-                        .push(
-                            widget::dropdown(labels, Some(selected), Msg::Preference).width(Fill),
-                        ),
-                );
-            }
             col = col
                 .push(
                     widget::row([])
@@ -603,52 +683,181 @@ impl Connect {
                     "Enter a host name or IP address, optionally with a port.",
                 ))
             }
+            if !p.direct {
+                let mut labels = vec!["Choose after sign-in".to_owned(), "Auto select".to_owned()];
+                labels.extend(p.gateways.iter().map(|g| g.label.clone()));
+                let selected = if p.automatic {
+                    1
+                } else if p.gateway.is_empty() {
+                    0
+                } else if let Some(i) = p.gateways.iter().position(|g| g.address == p.gateway) {
+                    i + 2
+                } else {
+                    labels.push(p.gateway.clone());
+                    labels.len() - 1
+                };
+                let preference =
+                    widget::dropdown(labels, Some(selected), Msg::Preference).width(Fill);
+                let label = text::heading("Gateway");
+                if narrow {
+                    col = col.push(
+                        widget::column([])
+                            .spacing(spacing.space_xxxs)
+                            .push(label)
+                            .push(preference),
+                    );
+                } else {
+                    col = col.push(
+                        widget::row([])
+                            .align_y(Alignment::Center)
+                            .spacing(spacing.space_xxs)
+                            .push(label)
+                            .push(preference),
+                    );
+                }
+            }
         }
-        let action = if active { "Disconnect" } else { "Connect" };
+        let action = if pending.is_some() {
+            "Cancel"
+        } else if active {
+            "Disconnect"
+        } else {
+            "Connect"
+        };
         col = col.push(
             button::custom(widget::container(text::heading(action)).center_x(Fill))
                 .width(Fill)
-                .padding(12)
-                .class(if active {
+                .padding(if compact {
+                    spacing.space_xxs
+                } else {
+                    spacing.space_xs
+                })
+                .class(if pending.is_some() || active {
                     cosmic::theme::Button::Standard
                 } else {
                     cosmic::theme::Button::Suggested
                 })
-                .on_press_maybe(if active {
+                .on_press_maybe(if pending.is_some() {
+                    Some(Msg::Cancel)
+                } else if active {
                     Some(Msg::Disconnect)
                 } else {
                     p.valid().then_some(Msg::Connect)
                 }),
         );
-        let mut footer = widget::row([]).spacing(if narrow { 0 } else { 6 });
-        footer = footer.push(button::text("Options").on_press(Msg::Show(Page::Options)));
+        let mut footer = widget::row([])
+            .spacing(if narrow { 0 } else { spacing.space_xxs })
+            .push(button::text("Options").on_press(Msg::Show(Page::Options)));
         if !active {
             footer = footer.push(button::text("Saved").on_press(Msg::Show(Page::Saved)));
         }
-        let controls =
-            col.push(footer.push(button::text("About").on_press(Msg::Show(Page::About))));
-        if wide {
-            widget::row([])
-                .align_y(Alignment::Center)
-                .spacing(28)
-                .push(status.width(iced::Length::FillPortion(2)))
-                .push(controls.width(iced::Length::FillPortion(3)))
-                .into()
-        } else {
-            widget::column([])
-                .spacing(gap)
-                .push(status)
-                .push(controls)
-                .into()
+        let footer = footer.push(button::text("About").on_press(Msg::Show(Page::About)));
+        if pending.is_none() {
+            col = col.push(footer);
         }
+        let mut home = widget::column([])
+            .width(Fill)
+            .spacing(gap)
+            .align_x(Alignment::Center);
+        if wide {
+            home = home.push(
+                widget::row([])
+                    .align_y(Alignment::Center)
+                    .spacing(spacing.space_m)
+                    .push(status.width(iced::Length::FillPortion(2)))
+                    .push(col.width(iced::Length::FillPortion(3))),
+            );
+        } else {
+            home = home.push(status).push(col);
+        }
+        if self.has_console() {
+            home = home.push(self.console(height));
+        }
+        home.into()
+    }
+    fn console(&self, height: f32) -> Element<'_, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let mut panel = widget::column([])
+            .spacing(spacing.space_xxs)
+            .align_x(Alignment::Center);
+        if !self.notice.is_empty() {
+            panel = panel.push(
+                text::heading(&self.notice).wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
+            );
+        }
+        let menu = self
+            .pending
+            .as_ref()
+            .and_then(|(term, _)| term.menu.as_ref());
+        if let Some(menu) = menu {
+            panel = panel.push(gateway_panel(menu));
+        }
+        let header = widget::row([])
+            .align_y(Alignment::Center)
+            .push(text::heading(if self.expanded {
+                "Hide console"
+            } else {
+                "Show console"
+            }))
+            .push(space::horizontal())
+            .push(text::caption("F6"));
+        panel = panel.push(
+            button::custom(header)
+                .id("console-toggle".into())
+                .width(Fill)
+                .padding([spacing.space_xxs, spacing.space_xs])
+                .class(cosmic::theme::Button::Text)
+                .on_press(Msg::ToggleConsole),
+        );
+        if self.expanded {
+            let mut output = self
+                .pending
+                .as_ref()
+                .map(|(term, _)| term.transcript())
+                .or_else(|| self.failed_output.clone())
+                .unwrap_or_default();
+            let interactive = self.pending.is_some() && menu.is_none();
+            if interactive {
+                output.push('▏');
+            }
+            let log = widget::text(output)
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .wrapping(iced::advanced::text::Wrapping::WordOrGlyph)
+                .width(Fill);
+            let rows = if interactive {
+                height * 0.32
+            } else {
+                height * 0.18
+            };
+            panel = panel.push(
+                widget::container(
+                    widget::scrollable(log)
+                        .id("console-input")
+                        .height(rows.clamp(72., 200.))
+                        .anchor_bottom(),
+                )
+                .padding(spacing.space_xs)
+                .width(Fill)
+                .class(cosmic::theme::Container::Card),
+            );
+            if interactive {
+                panel = panel.push(text::caption(
+                    "Type here and press Enter. Passwords stay hidden.",
+                ));
+            }
+        }
+        panel.into()
     }
     fn options(&self, narrow: bool) -> Element<'_, Msg> {
         let p = &self.profile;
-        let mut col = widget::column([]).spacing(16).push(if narrow {
-            text::title3("Options")
-        } else {
-            text::title2("Connection options")
-        });
+        let mut col = widget::column([])
+            .spacing(cosmic::theme::spacing().space_s)
+            .push(if narrow {
+                text::title3("Options")
+            } else {
+                text::title2("Connection options")
+            });
         col = col.push(
             widget::row([])
                 .align_y(Alignment::Center)
@@ -729,84 +938,41 @@ impl Connect {
     }
 }
 
-fn gateway_panel(menu: &gateway::Menu) -> Element<'static, Msg> {
-    let labels: Vec<_> = menu.entries.iter().map(|g| g.label.clone()).collect();
-    let mut col = widget::column([])
-        .spacing(16)
-        .push(text::title3("Choose a gateway"))
-        .push(
-            widget::dropdown(labels, None, Msg::Choose)
-                .placeholder("Select to connect")
-                .width(Fill),
-        );
-    let mut actions = widget::row([])
-        .align_y(Alignment::Center)
-        .push(button::text("Cancel").on_press(Msg::Cancel))
-        .push(space::horizontal());
-    if menu.previous {
-        actions = actions.push(button::text("Previous").on_press(Msg::More(false)))
-    }
-    if menu.next {
-        actions = actions.push(button::text("Next").on_press(Msg::More(true)))
-    }
-    col = col.push(actions);
-    widget::container(widget::scrollable(
-        widget::container(col)
-            .padding(12)
-            .width(Fill)
-            .max_width(480),
-    ))
-    .center(Fill)
-    .into()
+/// Take focus away from buttons so Enter answers the prompt instead of pressing Cancel.
+fn focus_console() -> app::Task<Msg> {
+    iced::widget::operation::focus("console-input")
 }
 
-fn terminal_panel(connecting: bool, mut output: String, size: Size) -> Element<'static, Msg> {
-    let compact = size.height < 320.;
-    let label = if connecting {
-        "Connecting…"
-    } else {
-        "Disconnecting…"
-    };
-    let icon = widget::svg(widget::svg::Handle::from_memory(
-        include_bytes!("../assets/pending.svg").as_slice(),
-    ))
-    .width(32)
-    .height(32);
-    let header = widget::row([])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .push(icon)
-        .push(text::heading(label))
-        .push(space::horizontal())
-        .push(button::standard("Cancel").on_press(Msg::Cancel));
-    output.push('▏');
-    let log = widget::text(output)
-        .font(iced::Font::MONOSPACE)
-        .size(13)
-        .wrapping(iced::advanced::text::Wrapping::WordOrGlyph)
-        .width(Fill);
-    let panel = widget::container(widget::scrollable(log).height(Fill).anchor_bottom())
-        .padding(12)
-        .width(Fill)
-        .height(Fill)
-        .class(cosmic::theme::Container::Card);
-    let content = widget::column([])
-        .spacing(if compact { 6 } else { 12 })
-        .push(header)
-        .push(panel)
-        .push(text::caption(
-            "Type here and press Enter. Passwords stay hidden.",
-        ));
-    widget::container(
-        widget::container(content)
-            .padding(if compact { 8 } else { 16 })
+fn gateway_panel(menu: &gateway::Menu) -> Element<'static, Msg> {
+    let spacing = cosmic::theme::spacing();
+    let mut col = widget::column([])
+        .spacing(spacing.space_xxs)
+        .push(text::heading("Choose a gateway"));
+    for (i, entry) in menu.entries.iter().enumerate() {
+        col = col.push(
+            button::custom(
+                text::body(entry.label.clone())
+                    .wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
+            )
+            .padding([spacing.space_xxs, spacing.space_s])
             .width(Fill)
-            .height(Fill)
-            .max_width(840)
-            .max_height(650),
-    )
-    .center(Fill)
-    .into()
+            .class(cosmic::theme::Button::Standard)
+            .on_press(Msg::Choose(i)),
+        );
+    }
+    if menu.previous || menu.next {
+        let mut actions = widget::row([]);
+        if menu.previous {
+            actions = actions.push(button::text("Previous").on_press(Msg::More(false)));
+        }
+        if menu.next {
+            actions = actions
+                .push(space::horizontal())
+                .push(button::text("Next").on_press(Msg::More(true)));
+        }
+        col = col.push(actions);
+    }
+    col.into()
 }
 
 #[cfg(test)]
@@ -828,6 +994,8 @@ mod tests {
             saved: vec![],
             since: None,
             pending: None,
+            expanded: false,
+            failed_output: None,
             notice: String::new(),
             can_save: false,
             tray_enabled: false,
@@ -875,6 +1043,140 @@ mod tests {
         assert!(matches!(first(app.update(Msg::Close(id))), Action::Exit));
     }
 
+    fn prompt(script: &str) -> terminal::Terminal {
+        let mut term =
+            terminal::Terminal::spawn(std::process::Command::new("/bin/sh").args(["-c", script]))
+                .unwrap();
+        for _ in 0..400 {
+            assert!(term.poll().unwrap().is_none());
+            if !term.transcript().is_empty() {
+                return term;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        term.cancel();
+        panic!("missing prompt");
+    }
+
+    #[test]
+    fn collapse_preserves_prompt_and_failure() {
+        let mut app = example();
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.page = Page::Options;
+        app.begin(prompt("stty -echo; printf 'Code: '; read -r code; test \"$code\" = ab && printf 'Rejected'; exit 1"), true);
+        assert!(app.expanded);
+        let input = |s| Msg::Input(terminal::Input::test(s));
+        for msg in [
+            input("a"),
+            Msg::ToggleConsole,
+            input("x"),
+            Msg::Server("other".into()),
+            Msg::Mode(1),
+            Msg::Show(Page::Options),
+            Msg::Hip(true),
+            Msg::Forget(0),
+        ] {
+            let _ = app.update(msg);
+        }
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.profile, example().profile);
+        assert_eq!(app.saved.len(), 1);
+        assert!(!app.expanded);
+        for msg in [Msg::ToggleConsole, input("b\r"), Msg::ToggleConsole] {
+            let _ = app.update(msg);
+        }
+        for _ in 0..400 {
+            app.poll_command(false);
+            if app.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.expanded);
+        assert_eq!(app.failed_output.as_deref(), Some("Code: Rejected"));
+        assert_eq!(app.notice, "Connection failed.");
+        let _ = app.update(Msg::ToggleConsole);
+        assert!(app.expanded);
+        let _ = app.update(Msg::Server(String::new()));
+        assert!(!app.has_console());
+    }
+
+    #[test]
+    fn gateway_choice_works_with_console_hidden() {
+        let mut app = example();
+        let term = prompt(
+            r#"printf '? Which gateway do you want to connect to?\n> London (vpn.example.com)\n  Paris (vpn.example.com)\n↑↓ to move, enter to select, type to filter\n'; read -r choice; test "$choice" = j"#,
+        );
+        app.begin(term, true);
+        let _ = app.update(Msg::ToggleConsole);
+        for _ in 0..400 {
+            app.poll_command(false);
+            if app.pending.as_ref().unwrap().0.menu.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = app.update(Msg::Choose(1));
+        assert_eq!(app.profile.gateway, "vpn.example.com");
+        assert_eq!(app.saved[0].gateways.len(), 2);
+        assert!(!app.expanded);
+        for _ in 0..400 {
+            app.poll_command(true);
+            if app.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.has_console());
+        app.begin(prompt("printf Ready; read -r answer"), false);
+        assert!(app.expanded);
+        let _ = app.update(Msg::Cancel);
+        assert!(!app.has_console());
+    }
+
+    #[derive(Default)]
+    struct LayoutCheck {
+        labels: Vec<String>,
+        controls: Vec<iced::Rectangle>,
+        toggle: Option<iced::Rectangle>,
+        page: Option<iced::Rectangle>,
+    }
+    impl iced::advanced::widget::Operation for LayoutCheck {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            visit(self);
+        }
+        fn text(
+            &mut self,
+            _: Option<&iced::advanced::widget::Id>,
+            _: iced::Rectangle,
+            label: &str,
+        ) {
+            self.labels.push(label.into());
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&iced::advanced::widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn iced::advanced::widget::operation::Focusable,
+        ) {
+            if id == Some(&"console-toggle".into()) {
+                self.toggle = Some(bounds);
+            }
+            self.controls.push(bounds);
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&iced::advanced::widget::Id>,
+            _: iced::Rectangle,
+            content: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            // Iced visits nested scrollables first, then the outer page.
+            self.page = Some(content);
+        }
+    }
+
     #[test]
     fn render_pages() {
         let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
@@ -883,37 +1185,52 @@ mod tests {
             Some("tiny-skia"),
         ))
         .unwrap();
+        let menu = "? Which gateway do you want to connect to?\n> London (vpn.example.com)\n  Paris (vpn.example.com)\n↑↓ to move, enter to select, type to filter";
         let mut app = example();
-        for (w, h) in [(380, 480), (280, 190), (320, 380), (600, 260), (760, 580)] {
-            app.since = None;
-            for (i, page) in [
-                Page::Home,
-                Page::Options,
-                Page::Saved,
-                Page::About,
-                Page::Home,
-                Page::Home,
-                Page::Home,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                app.page = page;
-                if i == 0 {
-                    app.profile.gateway.clear();
+        // Include the minimum content area after window decorations and both sides of breakpoints.
+        for (w, h) in [
+            (380, 480),
+            (280, 180),
+            (280, 240),
+            (320, 380),
+            (360, 450),
+            (599, 480),
+            (600, 180),
+            (760, 580),
+            (760, 640),
+        ] {
+            for i in 0..11 {
+                app.page = match i {
+                    1 => Page::Options,
+                    2 => Page::Saved,
+                    3 => Page::About,
+                    _ => Page::Home,
+                };
+                app.since = matches!(i, 4 | 9).then(Instant::now);
+                app.profile.gateway = if app.since.is_some() {
+                    "vpn.example.com".into()
+                } else {
+                    String::new()
+                };
+                if matches!(i, 5..=7 | 9) {
+                    let mut term = if i == 6 {
+                        prompt("printf 'Sign-in complete. Select a gateway.'; read -r answer")
+                    } else {
+                        prompt("printf 'Password: '; read -r answer")
+                    };
+                    term.menu = (i == 6).then(|| gateway::Menu::parse(menu, false).unwrap());
+                    app.begin(term, i != 9);
                 }
-                if i == 4 {
-                    app.profile.gateway = "lon.example".into();
-                    app.since = Some(Instant::now());
+                if matches!(i, 8 | 10) {
+                    app.failed_output = Some("Authentication failed. Please try again.".into());
+                    app.notice = "Connection failed.".into();
+                    app.expanded = i == 8;
+                }
+                if i == 7 {
+                    let _ = app.update(Msg::ToggleConsole);
                 }
                 let size = Size::new(w as f32, h as f32);
-                let view = if i == 6 {
-                    gateway_panel(&gateway::Menu::parse("? Which gateway do you want to connect to?\n> London (lon.example)\n  Paris (par.example)\n↑↓ to move, enter to select, type to filter",false).unwrap())
-                } else if i == 5 {
-                    terminal_panel(true, "[sudo] password for user: ".into(), size)
-                } else {
-                    app.view()
-                };
+                let view = app.view();
                 let mut ui = UserInterface::build(view, size, Default::default(), &mut renderer);
                 let theme = cosmic::theme::active();
                 let style = iced::advanced::renderer::Style {
@@ -926,12 +1243,102 @@ mod tests {
                     &style,
                     iced::mouse::Cursor::Unavailable,
                 );
+                let mut check = LayoutCheck::default();
+                ui.operate(&renderer, &mut check);
+                let page = check.page.unwrap();
+                for b in check.controls {
+                    assert!(
+                        b.width > 0.
+                            && b.height > 0.
+                            && b.x >= 0.
+                            && b.x + b.width <= size.width + 1.
+                            && b.y + b.height <= page.y + page.height + 1.,
+                        "{w}x{h} state {i}: {b:?} in {page:?}"
+                    );
+                }
+                let has = |label: &str| check.labels.iter().any(|s| s == label);
+                if i >= 5 {
+                    assert!(has(if app.expanded {
+                        "Hide console"
+                    } else {
+                        "Show console"
+                    }));
+                    assert_eq!(has("Cancel"), app.pending.is_some());
+                    assert_eq!(has("Choose a gateway"), i == 6);
+                    assert_eq!(has("Connection failed."), matches!(i, 8 | 10));
+                    assert_eq!(has("Disconnecting"), i == 9);
+                    assert_eq!(has("Connecting"), matches!(i, 5..=7));
+                    assert_eq!(
+                        check.labels.iter().any(|s| s.contains("Password:")),
+                        matches!(i, 5 | 9)
+                    );
+                    assert_eq!(
+                        check
+                            .labels
+                            .iter()
+                            .any(|s| s.contains("Authentication failed")),
+                        i == 8
+                    );
+                }
                 let bytes = renderer.screenshot(
                     Size::new(w, h),
                     1.,
                     theme.cosmic().background(false).base.into(),
                 );
                 assert!(bytes.as_chunks::<4>().0.iter().any(|p| p != &bytes[..4]));
+                if (w, h) == (380, 480) && matches!(i, 5 | 7) {
+                    use iced::{Event, keyboard, mouse};
+                    use keyboard::{
+                        Key,
+                        key::{Code, Named, Physical},
+                    };
+                    let mut messages = Vec::new();
+                    let bounds = check.toggle.unwrap();
+                    let click = [
+                        mouse::Event::ButtonPressed(mouse::Button::Left),
+                        mouse::Event::ButtonReleased(mouse::Button::Left),
+                    ]
+                    .map(Event::Mouse);
+                    let _ = ui.update(
+                        &click,
+                        mouse::Cursor::Available(bounds.center()),
+                        &mut renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut messages,
+                    );
+                    assert!(matches!(messages.as_slice(), [Msg::ToggleConsole]));
+                    messages.clear();
+                    ui.operate(
+                        &renderer,
+                        &mut iced::advanced::widget::operation::focusable::focus(
+                            "console-toggle".into(),
+                        ),
+                    );
+                    let enter = keyboard::Event::KeyPressed {
+                        key: Key::Named(Named::Enter),
+                        modified_key: Key::Named(Named::Enter),
+                        physical_key: Physical::Code(Code::Enter),
+                        location: keyboard::Location::Standard,
+                        modifiers: keyboard::Modifiers::empty(),
+                        text: None,
+                        repeat: false,
+                    };
+                    let (_, statuses) = ui.update(
+                        &[Event::Keyboard(enter)],
+                        mouse::Cursor::Unavailable,
+                        &mut renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut messages,
+                    );
+                    assert!(matches!(messages.as_slice(), [Msg::ToggleConsole]));
+                    assert_eq!(statuses, [iced::event::Status::Captured]);
+                }
+                drop(ui);
+                if let Some((term, _)) = app.pending.take() {
+                    term.cancel().join().unwrap().unwrap();
+                }
+                app.failed_output = None;
+                app.notice.clear();
                 if let Some(dir) = std::env::var_os("GP_PREVIEW_DIR") {
                     std::fs::write(
                         std::path::PathBuf::from(dir).join(format!("{w}x{h}-{i}.rgba")),
