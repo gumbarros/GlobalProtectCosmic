@@ -16,7 +16,7 @@ This project is not affiliated with or endorsed by Palo Alto Networks, System76 
 
 - Connect through a portal or directly to a gateway
 - Choose a gateway after sign-in, or let gpclient select one automatically
-- Answer sudo and sign-in prompts in an embedded terminal
+- Answer sudo and sign-in prompts in a collapsible console on the main screen
 - Saved servers, each with its own options
 - Optional system tray icon with Connect and Disconnect
 - External browser sign-in, HIP reports, and an option to disable DTLS and ESP
@@ -36,7 +36,7 @@ The package is built for amd64 on Ubuntu 24.04, the base of Pop!_OS 24.04.
 ## Use
 
 1. Enter the portal hostname, or switch to **Gateway** for a direct connection.
-2. Click **Connect** and answer the prompts in the embedded terminal. Passwords normally show no characters as you type. Browser sign-in may open a separate window.
+2. Click **Connect** and answer the prompts in the console that opens below the button. Click its header or press F6 to hide or show it. Passwords normally show no characters as you type. Browser sign-in may open a separate window.
 3. If the portal offers several gateways, choose one from the list. **Auto select** skips this step and tries them in priority order.
 4. Click **Disconnect** to end the session.
 
