@@ -23,6 +23,10 @@ impl fmt::Debug for Input {
     }
 }
 impl Input {
+    #[cfg(test)]
+    pub fn test(value: &str) -> Self {
+        Self(value.into())
+    }
     pub fn key(event: Event) -> Option<Self> {
         let Event::KeyPressed {
             key,
@@ -37,6 +41,7 @@ impl Input {
             return None;
         }
         let bytes = match key {
+            Key::Named(Named::Tab | Named::F6) => return None,
             Key::Named(Named::Enter) => "\r",
             Key::Named(Named::Backspace) => "\x7f",
             Key::Named(Named::Escape) => "\x1b",
@@ -60,6 +65,8 @@ pub struct Terminal {
     master: File,
     child: Child,
     output: Vec<u8>,
+    // Keep earlier output for the console while parsing only the latest menu frame.
+    frame_start: usize,
     pub menu: Option<crate::gateway::Menu>,
     paging: bool,
     submitted: bool,
@@ -100,6 +107,7 @@ impl Terminal {
             master: pair.master.into(),
             child: command.spawn()?,
             output: Vec::new(),
+            frame_start: 0,
             menu: None,
             paging: false,
             submitted: false,
@@ -128,7 +136,7 @@ impl Terminal {
         self.master
             .write_all(if next { b"\x1b[6~" } else { b"\x1b[5~" })?;
         self.menu = None;
-        self.output.clear();
+        self.frame_start = self.output.len();
         self.paging = true;
         Ok(())
     }
@@ -137,13 +145,13 @@ impl Terminal {
             self.master.write_all(keys.as_bytes())?;
             self.menu = None;
             self.submitted = true;
-            self.output.clear();
+            self.frame_start = self.output.len();
         }
         Ok(())
     }
     pub fn send(&mut self, input: Input) -> io::Result<()> {
         // Do not send type-ahead before the first prompt is displayed.
-        if self.output.is_empty() || self.menu.is_some() {
+        if self.output.len() == self.frame_start || self.menu.is_some() || self.paging {
             return Ok(());
         }
         self.master.write_all(input.0.as_bytes())
@@ -176,7 +184,9 @@ impl Terminal {
             }
         }
         if self.output.len() > 16384 {
-            self.output.drain(..self.output.len() - 16384);
+            let removed = self.output.len() - 16384;
+            self.frame_start = self.frame_start.saturating_sub(removed);
+            self.output.drain(..removed);
         }
         Ok(status)
     }
@@ -185,7 +195,8 @@ impl Terminal {
     }
     fn plain_text(&self, overwrite: bool) -> String {
         let mut out = String::new();
-        let data = String::from_utf8_lossy(&self.output);
+        let start = if overwrite { 0 } else { self.frame_start };
+        let data = String::from_utf8_lossy(&self.output[start..]);
         let mut chars = data.chars().peekable();
         let mut line = 0;
         while let Some(c) = chars.next() {
@@ -231,6 +242,7 @@ mod tests {
             if let Some(status) = term.poll().unwrap() {
                 assert!(status.success());
                 assert_eq!(pages, 2);
+                assert!(term.transcript().contains("London"));
                 return;
             }
             term.read_menu();
