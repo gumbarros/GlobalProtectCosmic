@@ -31,7 +31,7 @@ Download the `.deb` from the [latest release](https://github.com/gumbarros/Globa
 sudo apt install ./globalprotect-cosmic_*_amd64.deb
 ```
 
-The package is built for amd64 on Ubuntu 24.04, the base of Pop!_OS 24.04.
+The package is built for amd64 on Ubuntu 26.04, the base of Pop!_OS 26.04. Older releases are not supported.
 
 ## Use
 
