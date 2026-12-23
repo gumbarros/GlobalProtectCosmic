@@ -12,6 +12,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus},
+    time::{Duration, Instant},
 };
 
 // Messages can appear in Iced diagnostics. Never format typed characters.
@@ -68,7 +69,7 @@ pub struct Terminal {
     // Keep earlier output for the console while parsing only the latest menu frame.
     frame_start: usize,
     pub menu: Option<crate::gateway::Menu>,
-    paging: bool,
+    redraw_started: Option<Instant>,
     submitted: bool,
 }
 impl Terminal {
@@ -109,21 +110,29 @@ impl Terminal {
             output: Vec::new(),
             frame_start: 0,
             menu: None,
-            paging: false,
+            redraw_started: None,
             submitted: false,
         })
     }
     pub fn read_menu(&mut self) {
-        if self.submitted || self.menu.is_some() {
+        if self.submitted || self.frame_start == self.output.len() {
             return;
         }
-        if self.paging && !self.output.ends_with(b"\x1b[?25h") {
-            return;
+        const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
+        // Output after a displayed menu can replace it without a page request.
+        if self.menu.take().is_some() {
+            self.redraw_started = Some(Instant::now());
         }
-        let frame = self.plain_text(false);
-        if let Some(menu) = crate::gateway::Menu::parse(&frame, self.paging) {
-            self.menu = Some(menu);
-            self.paging = false;
+        // Only a finished redraw may omit the question and footer.
+        let finished = self.redraw_started.is_some() && self.output.ends_with(CURSOR_SHOW);
+        self.menu = crate::gateway::Menu::parse(&self.plain_text(false), finished);
+        if finished || self.menu.is_some() {
+            self.redraw_started = None;
+        }
+        // The rest of a frame can arrive after its entries, so keep parsing it until it ends.
+        if self.menu.is_some() && self.output.ends_with(CURSOR_SHOW) {
+            // Keep the menu in the transcript but out of future parses.
+            self.frame_start = self.output.len();
         }
     }
     pub fn page(&mut self, next: bool) -> io::Result<()> {
@@ -137,7 +146,7 @@ impl Terminal {
             .write_all(if next { b"\x1b[6~" } else { b"\x1b[5~" })?;
         self.menu = None;
         self.frame_start = self.output.len();
-        self.paging = true;
+        self.redraw_started = Some(Instant::now());
         Ok(())
     }
     pub fn choose(&mut self, index: usize) -> io::Result<()> {
@@ -150,8 +159,13 @@ impl Terminal {
         Ok(())
     }
     pub fn send(&mut self, input: Input) -> io::Result<()> {
-        // Do not send type-ahead before the first prompt is displayed.
-        if self.output.len() == self.frame_start || self.menu.is_some() || self.paging {
+        // Guard split redraws briefly, even if the cursor-show marker never arrives.
+        // Outside a redraw, wait for output before accepting type-ahead.
+        let waiting = match self.redraw_started {
+            Some(start) => start.elapsed() < Duration::from_millis(500),
+            None => self.output.len() == self.frame_start,
+        };
+        if self.menu.is_some() || waiting {
             return Ok(());
         }
         self.master.write_all(input.0.as_bytes())
@@ -229,15 +243,100 @@ impl Terminal {
 mod tests {
     use super::*;
     #[test]
+    fn unrecognized_page_allows_console_input() {
+        check_console_recovery(Some(true));
+        check_console_recovery(Some(false));
+    }
+
+    #[test]
+    fn unsolicited_redraw_allows_console_input() {
+        check_console_recovery(None);
+    }
+
+    fn check_console_recovery(page: Option<bool>) {
+        let mut term = Terminal::spawn(Command::new("/bin/sh").args(["-c", r#"
+                stty raw -echo
+                printf 'Earlier output\r\n? Which gateway do you want to connect to?\r\n^ North (north.example)\r\n> East (east.example)\r\nv West (west.example)\r\n↑↓ to move, enter to select\r\033[?25h'
+                case "$(dd bs=1 count=4 2>/dev/null)" in
+                    "$(printf '\033[6~')") printf 'Retry?\033[?25h' ;;
+                    "$(printf '\033[5~')") : ;;
+                    wake) printf 'Retry?' ;;
+                    *) exit 1 ;;
+                esac
+                test "$(dd bs=1 count=1 2>/dev/null)" = y
+            "#])).unwrap();
+        let mut triggered = false;
+        for _ in 0..300 {
+            if let Some(status) = term.poll().unwrap() {
+                assert!(status.success());
+                assert!(term.transcript().contains("Earlier output"));
+                return;
+            }
+            term.read_menu();
+            if !triggered && term.menu.is_some() {
+                term.send(Input::test("oops")).unwrap();
+                if let Some(next) = page {
+                    term.page(next).unwrap();
+                    term.send(Input::test("oops")).unwrap();
+                } else {
+                    // Synchronize an unsolicited redraw with the first menu.
+                    term.master.write_all(b"wake").unwrap();
+                }
+                triggered = true;
+            } else if triggered && (page == Some(false) || term.transcript().contains("Retry?")) {
+                term.send(Input::test("y")).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        term.cancel();
+        panic!("console input blocked after redraw (page={page:?})");
+    }
+
+    #[test]
+    fn split_footer_keeps_menu() {
+        let mut term = Terminal::spawn(Command::new("/bin/sh").args(["-c", r#"
+            stty raw -echo
+            printf '? Which gateway do you want to connect to?\r\n> East (east.example)\r\n  West (west.example)\r\n↑↓ to move, enter to select'
+            test "$(dd bs=1 count=4 2>/dev/null)" = wake || exit 1
+            printf ', type to filter\r\033[?25h'
+            test "$(dd bs=1 count=2 2>/dev/null)" = "$(printf 'j\r')"
+        "#])).unwrap();
+        let (mut woken, mut chosen) = (false, false);
+        for _ in 0..300 {
+            if let Some(status) = term.poll().unwrap() {
+                assert!(status.success() && chosen);
+                return;
+            }
+            term.read_menu();
+            if !woken && term.menu.is_some() {
+                term.master.write_all(b"wake").unwrap();
+                woken = true;
+            } else if woken && !chosen {
+                assert!(term.menu.is_some());
+                if term.output.ends_with(b"\x1b[?25h") {
+                    term.choose(1).unwrap();
+                    chosen = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        term.cancel();
+        panic!("menu lost after split footer");
+    }
+
+    #[test]
     fn gateway_prompt_round_trip() {
         let mut term=Terminal::spawn(Command::new("/bin/sh").args(["-c",r#"
             stty raw -echo
             printf '\033[?25l? Which gateway do you want to connect to? \r\n\033[36m>\033[0m London (lon.example)\r\nv Paris (par.example)\r\n↑↓ to move, enter to select, type to filter\r\033[?25h'
             test "$(dd bs=1 count=4 2>/dev/null)" = "$(printf '\033[6~')" || exit 1
-            printf '\033[?25l\r\n^ Paris (par.example)\033[K\r\n> Tokyo (tyo.example)\033[K\r\n\r\033[?25h'
+            printf '\033[?25l\r\n^ Paris (par.example)\033[K\r\n> Tokyo (tyo.example)\033[K\r\n\r\033[?25'
+            test "$(dd bs=1 count=4 2>/dev/null)" = wake || exit 1
+            printf 'h'
             test "$(dd bs=1 count=2 2>/dev/null)" = "$(printf 'k\r')"
         "#])).unwrap();
         let mut pages = 0;
+        let mut split = false;
         for _ in 0..200 {
             if let Some(status) = term.poll().unwrap() {
                 assert!(status.success());
@@ -246,6 +345,12 @@ mod tests {
                 return;
             }
             term.read_menu();
+            if !split && term.output.ends_with(b"\x1b[?25") {
+                assert!(term.menu.is_none());
+                term.send(Input::test("oops")).unwrap();
+                term.master.write_all(b"wake").unwrap();
+                split = true;
+            }
             if let Some(menu) = &term.menu {
                 if pages == 0 {
                     assert_eq!(menu.entries[0].address, "lon.example");
