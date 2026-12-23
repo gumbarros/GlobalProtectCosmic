@@ -140,18 +140,37 @@ fn write_config(path: PathBuf, bytes: &[u8]) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = fs::OpenOptions::new()
+    // A crashed process with the same ID may have left this file behind.
+    let _ = fs::remove_file(&temp);
+    let result = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temp)?;
-    file.write_all(bytes)?;
-    fs::rename(temp, path)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_write_does_not_block_later_saves() {
+        let dir = env::temp_dir().join(format!("globalprotect-cosmic-{}", std::process::id()));
+        let path = dir.join("profiles.json");
+        // Renaming a file over a directory fails after the temporary file is written.
+        fs::create_dir_all(&path).unwrap();
+        assert!(write_config(path.clone(), b"first").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        write_config(path.clone(), b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn addresses() {
         for addr in [

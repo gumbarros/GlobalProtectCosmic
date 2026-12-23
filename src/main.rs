@@ -15,6 +15,9 @@ use vpn::Profile;
 const DEFAULT_SIZE: Size = Size::new(380., 540.);
 const MIN_SIZE: Size = Size::new(280., 240.);
 const MAX_SIZE: Size = Size::new(760., 640.);
+const TITLE: &str = "GP Connect";
+/// How long the tunnel interface may lag behind a successful command.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
 
 fn main() -> cosmic::iced::Result {
     let settings = app::Settings::default()
@@ -70,6 +73,8 @@ struct Connect {
     saved: Vec<Profile>,
     since: Option<Instant>,
     pending: Option<(terminal::Terminal, bool)>,
+    /// When the pending command succeeded without the tunnel state matching yet.
+    settling: Option<Instant>,
     expanded: bool,
     failed_output: Option<String>,
     notice: String,
@@ -113,7 +118,8 @@ impl Connect {
         settings.platform_specific.application_id = <Self as cosmic::Application>::APP_ID.into();
         let (id, open) = window::open(settings);
         self.core.set_main_window_id(Some(id));
-        let title = self.set_window_title("GP Connect".into(), id);
+        // set_window_title would keep an entry for every window ever opened.
+        let title = self.core.set_title(Some(id), TITLE.into());
         open.discard().chain(title)
     }
     fn tray_event(&mut self, event: tray::Event) -> app::Task<Msg> {
@@ -184,11 +190,19 @@ impl Connect {
                     return;
                 }
                 Ok(Some(status)) if status.success() && online == *connecting => {}
-                Ok(Some(_)) => {
-                    let summary = if *connecting {
-                        "Connection failed."
-                    } else {
-                        "Disconnect failed."
+                Ok(Some(status))
+                    if status.success()
+                        && self.settling.get_or_insert_with(Instant::now).elapsed()
+                            < SETTLE_TIME =>
+                {
+                    return;
+                }
+                Ok(Some(status)) => {
+                    let summary = match (status.success(), *connecting) {
+                        (true, true) => "The command finished, but the VPN did not come up.",
+                        (true, false) => "The command finished, but the VPN is still up.",
+                        (false, true) => "Connection failed.",
+                        (false, false) => "Disconnect failed.",
                     };
                     self.failed_output = Some(terminal.transcript());
                     self.notice = summary.into();
@@ -266,6 +280,7 @@ impl Connect {
     fn begin(&mut self, child: terminal::Terminal, connect: bool) {
         self.page = Page::Home;
         self.expanded = true;
+        self.settling = None;
         self.pending = Some((child, connect));
     }
     fn has_console(&self) -> bool {
@@ -319,6 +334,7 @@ impl cosmic::Application for Connect {
             saved,
             since: vpn::active().then(Instant::now),
             pending: None,
+            settling: None,
             expanded: false,
             failed_output: None,
             can_save,
@@ -332,11 +348,11 @@ impl cosmic::Application for Connect {
                 "Could not read saved profiles.".into()
             },
         };
-        app.set_header_title("GP Connect".into());
+        app.set_header_title(TITLE.into());
         let task = app
             .core
             .main_window_id()
-            .map(|id| app.set_window_title("GP Connect".into(), id))
+            .map(|id| app.core.set_title(Some(id), TITLE.into()))
             .unwrap_or_default();
         (app, task)
     }
@@ -411,6 +427,7 @@ impl cosmic::Application for Connect {
             Msg::Cancel => self.cancel(),
             Msg::Input(input) => {
                 if self.expanded
+                    && self.settling.is_none()
                     && self.core.main_window_id().is_some()
                     && let Some((terminal, _)) = &mut self.pending
                     && let Err(e) = terminal.send(input)
@@ -994,6 +1011,7 @@ mod tests {
             saved: vec![],
             since: None,
             pending: None,
+            settling: None,
             expanded: false,
             failed_output: None,
             notice: String::new(),
@@ -1099,6 +1117,45 @@ mod tests {
         assert!(app.expanded);
         let _ = app.update(Msg::Server(String::new()));
         assert!(!app.has_console());
+    }
+
+    #[test]
+    fn reopening_window_does_not_store_titles() {
+        let mut app = example();
+        for _ in 0..3 {
+            app.core.set_main_window_id(None);
+            let _ = app.show_window();
+            let id = app.core.main_window_id().unwrap();
+            assert_eq!(app.title(id), "");
+        }
+    }
+
+    #[test]
+    fn success_waits_for_tunnel_state() {
+        for connect in [true, false] {
+            for settles in [true, false] {
+                let mut app = example();
+                app.begin(prompt("printf Ready; sleep 0.1"), connect);
+                for _ in 0..400 {
+                    app.poll_command(!connect);
+                    if app.settling.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(app.settling.is_some() && app.pending.is_some());
+                assert!(app.failed_output.is_none() && app.notice.is_empty());
+                if settles {
+                    app.poll_command(connect);
+                } else {
+                    app.settling = Instant::now().checked_sub(SETTLE_TIME);
+                    app.poll_command(!connect);
+                }
+                assert!(app.pending.is_none());
+                assert_eq!(app.failed_output.is_none(), settles);
+                assert_eq!(app.notice.is_empty(), settles);
+            }
+        }
     }
 
     #[test]
