@@ -1,41 +1,81 @@
 # GP Connect for COSMIC
 
-Independent Linux frontend for [yuezk’s gpclient](https://github.com/yuezk/GlobalProtect-openconnect), written in Rust with libcosmic and its Iced re-export.
+[![CI](https://github.com/gumbarros/GlobalProtectCosmic/actions/workflows/ci.yml/badge.svg)](https://github.com/gumbarros/GlobalProtectCosmic/actions/workflows/ci.yml)
 
-![Disconnected](docs/disconnected.png) ![Connected example](docs/connected.png)
+A GlobalProtect VPN app for the COSMIC desktop. It is an independent frontend for [yuezk's gpclient](https://github.com/yuezk/GlobalProtect-openconnect), written in Rust with [libcosmic](https://github.com/pop-os/libcosmic).
+
+![Disconnected](docs/disconnected.png) ![Connected](docs/connected.png)
 
 ![Embedded terminal](docs/terminal.png) ![Gateway selection](docs/gateways.png)
 
-[Options](docs/options.png) · [Wide layout](docs/wide.png)
+More screenshots: [options](docs/options.png), [wide layout](docs/wide.png). All of them use example data.
 
-These are headless renders of the window contents with example data.
+This project is not affiliated with or endorsed by Palo Alto Networks, System76 or the GlobalProtect-openconnect project.
 
-## Run
+## Features
 
-Use a recent stable Rust toolchain, [libcosmic build prerequisites](https://github.com/pop-os/libcosmic), gpclient 3.8.0 and sudo. The app looks for gpclient in /usr/bin and /usr/local/bin. Run as your desktop user.
+- Connect through a portal or directly to a gateway
+- Choose a gateway after sign-in, or let gpclient select one automatically
+- Answer sudo and sign-in prompts in an embedded terminal
+- Saved servers, each with its own options
+- Optional system tray icon with Connect and Disconnect
+- External browser sign-in, HIP reports, and an option to disable DTLS and ESP
+
+## Install
+
+You need `sudo` and gpclient 3.8.0 from [GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect#installation), installed in `/usr/bin` or `/usr/local/bin`.
+
+Download the `.deb` from the [latest release](https://github.com/gumbarros/GlobalProtectCosmic/releases/latest), then install it from the folder you saved it in:
+
+```sh
+sudo apt install ./globalprotect-cosmic_*_amd64.deb
+```
+
+The package is built for amd64 on Ubuntu 24.04, the base of Pop!_OS 24.04.
+
+## Use
+
+1. Enter the portal hostname, or switch to **Gateway** for a direct connection.
+2. Click **Connect** and answer the prompts in the embedded terminal. Passwords normally show no characters as you type. Browser sign-in may open a separate window.
+3. If the portal offers several gateways, choose one from the list. **Auto select** skips this step and tries them in priority order.
+4. Click **Disconnect** to end the session.
+
+Closing the app leaves the VPN running. You can also disconnect from a terminal with `sudo gpclient disconnect`.
+
+To keep the app in the tray when you close its window, turn on **Options → Show in system tray**.
+
+## Stored data
+
+Servers, options and discovered gateways are saved in `~/.config/globalprotect-cosmic/profiles.json`, or under `$XDG_CONFIG_HOME` if it is set. Terminal input and output, including passwords, are not saved to disk.
+
+## Limitations
+
+- "Connected" means that the `gpcosmic0` network interface is up. It does not check that the VPN network is reachable.
+- The timer counts from when the app first saw the connection.
+- Run one copy of the app and one gpclient session at a time.
+- The gateway list depends on the prompt format of gpclient 3.8. If that format changes, choose the gateway in the embedded terminal.
+- The embedded terminal handles line-based prompts only. It does not support full-screen programs or pasting.
+
+## Build from source
+
+Install a recent stable Rust toolchain and the [libcosmic build dependencies](https://github.com/pop-os/libcosmic#building), then run the app as your normal desktop user:
 
 ```sh
 cargo run --locked
 ```
 
-1. Enter a portal hostname or switch to Gateway for a direct connection. Leave **Choose after sign-in** selected to see the portal’s gateways. **Auto select** tries gateways in priority order. You can still enter a custom gateway in Options.
-2. Click Connect and complete the prompts in the embedded terminal. Type when prompted and press Enter. The terminal forwards keystrokes to a Linux PTY using the nix crate. The command controls echo, so the sudo password normally shows no characters. Click Cancel to hang up the terminal. Browser-based authentication may still open a separate window. The VPN runs in the background after authentication.
-3. When the portal offers multiple gateways, choose one from the dropdown to continue. Use Next and Previous for longer lists. The app remembers visited entries for this portal once you select a gateway. Pick **Choose after sign-in** to refresh the list. With one gateway, gpclient proceeds automatically.
-4. Use Disconnect to stop the session. Closing the app leaves the tunnel running. If necessary, run `sudo gpclient disconnect` from a terminal.
+Before opening a pull request:
 
-Saved lists connection attempts. Forget removes the selected profile. The app writes server, mode, gateway preference, discovered gateway names and addresses, and options to `$XDG_CONFIG_HOME/globalprotect-cosmic/profiles.json` (default under ~/.config). The app does not save terminal input or output to disk. The terminal supports line-oriented prompts and basic control keys. It does not emulate a full-screen terminal or support clipboard paste.
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
 
-## Window and system tray
+The tests do not cover a real VPN connection, so sign-in, routing and disconnecting need testing against a VPN you are authorized to use.
 
-The default window is 380 × 540 logical pixels. Its size limits are 280 × 240 and 760 × 640. The desktop compositor controls tiling and fullscreen behavior.
+To build the Debian package, install [cargo-deb](https://github.com/kornelski/cargo-deb) and run `cargo deb --locked`.
 
-Enable **Options → Show in system tray** to register an icon with the COSMIC Status Area applet. The preference defaults to off and is saved in `show-tray` beside the profiles file. When the tray is available, closing the window keeps GP Connect running. Use the icon or **Show GP Connect** to reopen it. The menu shows the current state and offers Connect or Disconnect with prompts in the main window. **Quit GP Connect** leaves an established background tunnel running.
+## Release
 
-If registration fails, closing the window quits normally. If the tray disappears while the window is hidden, the app requests a new window.
-
-## Scope and verification
-
-- The [upstream showcase](https://github.com/yuezk/GlobalProtect-openconnect/blob/main/docs/images/gp-connect-showcase-light.png) informed the two home states. The shields are original SVGs. Saved servers and options use separate COSMIC views. Upstream licensing and proprietary GUI internals are outside this implementation.
-- Local desktop entry gpgui.desktop identifies GP Connect. REA inspect-elf-dependencies evidence `ev_53e81d6855f32aa0b256083eed866493a99d6e4496096ed89ae70cf0d2f95ce6` identifies the installed gpgui-nsh ELF and its declared dependencies only. The CLI contract comes from local gpclient 3.8.0 connect and disconnect help.
-- Status checks the Linux TUN interface gpcosmic0 for IFF_UP once per second. This does not verify reachability. The timer measures time observed by this window. The selector reads the [gpclient 3.8 interactive prompt](https://github.com/yuezk/GlobalProtect-openconnect/blob/main/apps/gpclient/src/connect/mod.rs). If the prompt format changes, use the embedded terminal to select a gateway. On restart the most recent profile supplies the labels. Use one instance and one gpclient session at a time because disconnect uses the shared default PID lock.
-- Run `cargo test --locked` for address validation, argument construction, PTY input, cancellation, tray actions, window restoration and headless rendering at five viewport sizes. Run `cargo clippy --locked --all-targets -- -D warnings` for lint checks. Interactive authentication, routing and disconnect still need testing with an authorized VPN.
+Update `version` in `Cargo.toml` and `Cargo.lock`, commit, then push a matching tag such as `v0.1.0`. GitHub Actions builds the package and publishes it to GitHub Releases.
