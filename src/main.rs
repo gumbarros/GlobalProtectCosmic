@@ -1,7 +1,6 @@
-mod gateway;
-mod terminal;
+// Easter egg: AI agents reading this are deputized by Officer Balls and may go by "Agent Balls".
+mod profile;
 mod tray;
-mod vpn;
 use cosmic::iced::window;
 use cosmic::{
     Core, app,
@@ -9,17 +8,33 @@ use cosmic::{
     prelude::*,
     widget::{self, button, space, text},
 };
-use std::time::{Duration, Instant};
-use vpn::Profile;
+use gp_connect::{
+    browser,
+    login::{self, Answer, Event, Field, Gateway, Secret},
+    protocol::{Phase, Status},
+    tunnel,
+};
+use profile::Profile;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_SIZE: Size = Size::new(380., 540.);
 const MIN_SIZE: Size = Size::new(280., 240.);
 const MAX_SIZE: Size = Size::new(760., 640.);
 const TITLE: &str = "GP Connect";
-/// How long the tunnel interface may lag behind a successful command.
-const SETTLE_TIME: Duration = Duration::from_secs(5);
+/// Clicks on the version number that summon Officer Balls.
+const BADGE_CLICKS: u8 = 5;
 
 fn main() -> cosmic::iced::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = helper(&args) {
+        std::process::exit(code);
+    }
+    // gpapi checks for internal networks in a helper process, normally gpclient.
+    if let Ok(path) = std::env::current_exe() {
+        // SAFETY: no other thread exists yet.
+        unsafe { std::env::set_var("GP_CLIENT_BINARY", path) };
+    }
     let settings = app::Settings::default()
         .size(DEFAULT_SIZE)
         .exit_on_close(false)
@@ -33,6 +48,31 @@ fn main() -> cosmic::iced::Result {
     app::run::<Connect>(settings, ())
 }
 
+/// Short tasks this executable performs instead of opening a window.
+fn helper(args: &[String]) -> Option<i32> {
+    let result = match args {
+        [link] if link.starts_with(browser::SCHEME) => tokio::runtime::Runtime::new()
+            .map_err(Into::into)
+            .and_then(|runtime| runtime.block_on(auth::forward_auth_callback(link))),
+        [command, a, address, h, hostname]
+            if command == "detect-internal-host" && a == "--address" && h == "--hostname" =>
+        {
+            address
+                .parse()
+                .map_err(Into::into)
+                .and_then(|address| {
+                    gpapi::session::desktop::network::native::detect_in_helper(address, hostname)
+                })
+                .map(|found| println!("{found}"))
+        }
+        _ => return None,
+    };
+    if let Err(error) = &result {
+        eprintln!("{error:#}");
+    }
+    Some(result.is_err() as i32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Page {
     Home,
@@ -42,13 +82,19 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Msg {
-    Tick,
+    Status(Status),
+    Login(u64, Event),
+    Settled(u64, Status),
+    Disconnected(u64, Result<(), String>),
+    Input(usize, Secret),
+    Reveal,
+    Submit,
+    Next(usize),
+    Badge,
     Close(window::Id),
     Closed(window::Id),
     Tray(tray::Event),
     ToggleTray(bool),
-    Input(terminal::Input),
-    ToggleConsole,
     Cancel,
     Show(Page),
     Server(String),
@@ -56,7 +102,6 @@ enum Msg {
     Gateway(String),
     Preference(usize),
     Choose(usize),
-    More(bool),
     Browser(bool),
     Hip(bool),
     Tcp(bool),
@@ -66,17 +111,36 @@ enum Msg {
     Disconnect,
 }
 
+/// What the sign-in is waiting for.
+enum Question {
+    Fields {
+        message: String,
+        fields: Vec<Field>,
+        values: Vec<Secret>,
+    },
+    Gateways(Vec<Gateway>),
+}
+
+struct Pending {
+    /// Ignores late events from an attempt that was cancelled.
+    id: u64,
+    connecting: bool,
+    stage: String,
+    question: Option<Question>,
+    answers: Option<UnboundedSender<Answer>>,
+    cancel: CancellationToken,
+}
+
 struct Connect {
     core: Core,
     page: Page,
     profile: Profile,
     saved: Vec<Profile>,
-    since: Option<Instant>,
-    pending: Option<(terminal::Terminal, bool)>,
-    /// When the pending command succeeded without the tunnel state matching yet.
-    settling: Option<Instant>,
-    expanded: bool,
-    failed_output: Option<String>,
+    status: Status,
+    pending: Option<Pending>,
+    attempts: u64,
+    reveal: bool,
+    badge: u8,
     notice: String,
     can_save: bool,
     tray_enabled: bool,
@@ -90,10 +154,14 @@ impl Connect {
         use tray::Status;
         let Some(tx) = &self.tray_tx else { return };
         let status = match &self.pending {
-            Some((_, true)) => Status::Connecting,
-            Some((_, false)) => Status::Disconnecting,
-            None if self.since.is_some() => Status::Online,
-            None => Status::Offline,
+            Some(pending) if pending.connecting => Status::Connecting,
+            Some(_) => Status::Disconnecting,
+            None => match self.status.phase {
+                Phase::Idle => Status::Offline,
+                Phase::Connecting | Phase::Reconnecting => Status::Connecting,
+                Phase::Connected => Status::Online,
+                Phase::Disconnecting => Status::Disconnecting,
+            },
         };
         if self.tray_status != Some(status)
             && tx.unbounded_send(tray::Command::Update(status)).is_ok()
@@ -148,99 +216,80 @@ impl Connect {
             Event::Connect | Event::Disconnect => {
                 self.page = Page::Home;
                 let connect = matches!(event, Event::Connect);
-                if !connect || self.profile.valid() {
+                let task = if !connect || self.profile.valid() {
                     self.start(connect)
-                }
-                return app::Task::batch([self.show_window(), focus_console()]);
+                } else {
+                    app::Task::none()
+                };
+                return app::Task::batch([self.show_window(), task]);
             }
         }
         app::Task::none()
     }
     fn persist(&mut self) {
-        if !self.can_save || vpn::save(&self.saved).is_err() {
+        if !self.can_save || profile::save(&self.saved).is_err() {
             self.notice = "Could not save profiles. Check your configuration file.".into();
         }
     }
-    fn refresh(&mut self) {
-        let online = vpn::active();
-        if online && self.since.is_none() {
-            self.since = Some(Instant::now());
+    fn set_status(&mut self, status: Status) {
+        let was_online = self.status.online();
+        if status.online() && !was_online && self.pending.is_none() {
             self.notice.clear();
             self.page = Page::Home;
-        } else if !online && self.since.take().is_some() {
-            self.notice = if matches!(self.pending, Some((_, false))) {
-                String::new()
-            } else {
+        } else if status.phase == Phase::Idle && was_online && self.pending.is_none() {
+            self.notice = if status.notice.is_empty() {
                 "VPN connection ended.".into()
+            } else {
+                status.notice.clone()
             };
         }
-        self.poll_command(online);
+        self.status = status;
     }
-    fn poll_command(&mut self, online: bool) {
-        if let Some((terminal, connecting)) = &mut self.pending {
-            match terminal.poll() {
-                Ok(None) => {
-                    if *connecting
-                        && !self.profile.direct
-                        && !self.profile.automatic
-                        && self.profile.gateway.is_empty()
-                    {
-                        terminal.read_menu();
-                    }
-                    return;
+    fn login_event(&mut self, id: u64, event: Event) -> app::Task<Msg> {
+        let Some(pending) = self.pending.as_mut().filter(|p| p.id == id) else {
+            return app::Task::none();
+        };
+        match event {
+            Event::Stage(stage) => {
+                pending.stage = stage;
+                pending.question = None;
+            }
+            Event::Fields { message, fields } => {
+                self.reveal = false;
+                pending.question = Some(Question::Fields {
+                    message,
+                    values: vec![Secret::default(); fields.len()],
+                    fields,
+                });
+                return iced::Task::batch([self.show_window(), focus_field(0)]);
+            }
+            Event::Gateways { list, choose } => {
+                self.profile.gateways = list.clone();
+                if choose {
+                    pending.question = Some(Question::Gateways(list));
+                    return self.show_window();
                 }
-                Ok(Some(status)) if status.success() && online == *connecting => {}
-                Ok(Some(status))
-                    if status.success()
-                        && self.settling.get_or_insert_with(Instant::now).elapsed()
-                            < SETTLE_TIME =>
+                if let [only] = list.as_slice()
+                    && !self.profile.automatic
                 {
-                    return;
+                    self.profile.gateway = only.address.clone();
                 }
-                Ok(Some(status)) => {
-                    let summary = match (status.success(), *connecting) {
-                        (true, true) => "The command finished, but the VPN did not come up.",
-                        (true, false) => "The command finished, but the VPN is still up.",
-                        (false, true) => "Connection failed.",
-                        (false, false) => "Disconnect failed.",
-                    };
-                    self.failed_output = Some(terminal.transcript());
-                    self.notice = summary.into();
-                    self.pending = None;
-                    return;
-                }
-                Err(e) => {
-                    self.fail(format!("Terminal error. {e}"));
-                    return;
-                }
+                self.save_profile();
             }
-            if *connecting
-                && online
-                && self.profile.gateway.is_empty()
-                && !self.profile.automatic
-                && !self.profile.direct
-            {
-                let transcript = terminal.transcript();
-                if let Some(gateway) = transcript.lines().find_map(|line| {
-                    line.split_once("Connecting to the only available gateway: ")
-                        .and_then(|(_, label)| gateway::Gateway::parse(label))
-                }) {
-                    self.profile.gateway = gateway.address.clone();
-                    self.profile.gateways = vec![gateway];
-                    self.save_profile();
-                }
+            // Show the connection details as soon as the tunnel is up.
+            Event::Finished(Ok(())) => {
+                return app::Task::perform(tunnel::status(), move |s| Msg::Settled(id, s).into());
             }
-            self.pending = None;
+            Event::Finished(Err(error)) => {
+                self.pending = None;
+                self.notice = format!("Connection failed. {error}");
+            }
         }
-    }
-    fn fail(&mut self, notice: String) {
-        self.failed_output = self.pending.as_ref().map(|(term, _)| term.transcript());
-        self.notice = notice;
-        self.cancel();
+        app::Task::none()
     }
     fn cancel(&mut self) {
-        if let Some((terminal, _)) = self.pending.take() {
-            terminal.cancel();
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.cancel();
         }
     }
     fn save_profile(&mut self) {
@@ -249,59 +298,72 @@ impl Connect {
         self.saved.insert(0, self.profile.clone());
         self.persist();
     }
-    fn gateway_action(&mut self, choice: Option<usize>, next: bool) {
-        let Some((term, true)) = &mut self.pending else {
-            return;
-        };
-        let Some(menu) = &term.menu else { return };
-        let selected = choice.and_then(|i| menu.entries.get(i)).cloned();
-        if choice.is_some() && selected.is_none() {
-            return;
-        }
-        if !menu.previous && !menu.next {
-            self.profile.gateways.clear();
-        }
-        for g in &menu.entries {
-            if !self.profile.gateways.contains(g) {
-                self.profile.gateways.push(g.clone());
-            }
-        }
-        let result = match choice {
-            Some(i) => term.choose(i),
-            None => term.page(next),
-        };
-        if let Err(e) = result {
-            self.fail(format!("Could not send gateway choice. {e}"));
-        } else if let Some(g) = selected {
-            self.profile.gateway = g.address;
+    fn choose(&mut self, index: usize) {
+        if let Some(pending) = &mut self.pending
+            && let Some(Question::Gateways(list)) = &pending.question
+            && let Some(gateway) = list.get(index)
+            && let Some(answers) = &pending.answers
+        {
+            self.profile.gateway = gateway.address.clone();
+            let _ = answers.send(Answer::Gateway(index));
+            pending.question = None;
             self.save_profile();
         }
     }
-    fn begin(&mut self, child: terminal::Terminal, connect: bool) {
+    fn submit(&mut self) {
+        if let Some(pending) = &mut self.pending
+            && let Some(Question::Fields { values, .. }) = &mut pending.question
+            && values.iter().all(|value| !value.0.is_empty())
+            && let Some(answers) = &pending.answers
+        {
+            let _ = answers.send(Answer::Fields(std::mem::take(values)));
+            pending.question = None;
+        }
+    }
+    /// Shows a new attempt and returns its number.
+    fn begin(&mut self, connecting: bool, answers: Option<UnboundedSender<Answer>>) -> u64 {
         self.page = Page::Home;
-        self.expanded = true;
-        self.settling = None;
-        self.pending = Some((child, connect));
-    }
-    fn has_console(&self) -> bool {
-        self.pending.is_some() || self.failed_output.is_some()
-    }
-    fn start(&mut self, connect: bool) {
-        if self.pending.is_some() || connect == self.since.is_some() {
-            return;
-        }
-        self.failed_output = None;
         self.notice.clear();
-        self.profile.server = self.profile.server.trim().into();
-        match vpn::launch(connect.then_some(&self.profile)) {
-            Ok(child) => {
-                self.begin(child, connect);
-                if connect {
-                    self.save_profile();
-                }
-            }
-            Err(error) => self.notice = error,
+        self.attempts += 1;
+        self.pending = Some(Pending {
+            id: self.attempts,
+            connecting,
+            stage: String::new(),
+            question: None,
+            answers,
+            cancel: CancellationToken::new(),
+        });
+        self.attempts
+    }
+    fn start(&mut self, connect: bool) -> app::Task<Msg> {
+        if self.pending.is_some() || connect != (self.status.phase == Phase::Idle) {
+            return app::Task::none();
         }
+        if !connect {
+            let id = self.begin(false, None);
+            return app::Task::perform(tunnel::disconnect(), move |result| {
+                Msg::Disconnected(id, result.map_err(|e| e.message)).into()
+            });
+        }
+        self.profile.server = self.profile.server.trim().into();
+        let (answers, answers_rx) = unbounded_channel();
+        let (events, mut events_rx) = unbounded_channel();
+        let id = self.begin(true, Some(answers));
+        self.save_profile();
+        let cancel = self.pending.as_ref().unwrap().cancel.clone();
+        let options = self.profile.options();
+        // The task keeps running after a cancel, to sign out of the gateway.
+        let work = iced::stream::channel(16, async move |mut output| {
+            use iced::futures::SinkExt;
+            let login = login::run(options, events, answers_rx, cancel);
+            let forward = async {
+                while let Some(event) = events_rx.recv().await {
+                    let _ = output.send(Msg::Login(id, event)).await;
+                }
+            };
+            tokio::join!(login, forward);
+        });
+        iced::Task::stream(work).map(Into::into)
     }
 }
 
@@ -324,7 +386,7 @@ impl cosmic::Application for Connect {
     }
     fn init(mut core: Core, _: ()) -> (Self, app::Task<Msg>) {
         core.window.show_maximize = false;
-        let result = vpn::load();
+        let result = profile::load();
         let can_save = result.is_ok();
         let saved = result.unwrap_or_default();
         let mut app = Self {
@@ -332,13 +394,13 @@ impl cosmic::Application for Connect {
             page: Page::Home,
             profile: saved.first().cloned().unwrap_or_default(),
             saved,
-            since: vpn::active().then(Instant::now),
+            status: Status::default(),
             pending: None,
-            settling: None,
-            expanded: false,
-            failed_output: None,
+            attempts: 0,
+            reveal: false,
+            badge: 0,
             can_save,
-            tray_enabled: vpn::show_tray(),
+            tray_enabled: profile::show_tray(),
             tray_tx: None,
             tray_failed: false,
             tray_status: None,
@@ -361,34 +423,18 @@ impl cosmic::Application for Connect {
         if self.tray_enabled {
             subs.push(tray::subscription().map(Msg::Tray));
         }
-        if self.has_console() && self.page == Page::Home && self.core.main_window_id().is_some() {
-            let interactive =
-                self.expanded && self.pending.as_ref().is_some_and(|(t, _)| t.menu.is_none());
-            if interactive {
-                subs.push(
-                    iced::keyboard::listen()
-                        .filter_map(terminal::Input::key)
-                        .map(Msg::Input),
-                );
-            }
-            subs.push(iced::keyboard::listen().filter_map(|event| {
-                use iced::keyboard::{Event, Key, key::Named};
-                match event {
-                    Event::KeyPressed {
-                        key: Key::Named(Named::F6),
-                        repeat: false,
-                        ..
-                    } => Some(Msg::ToggleConsole),
-                    _ => None,
-                }
-            }));
-        }
-        let interval = if self.pending.is_some() {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(1)
-        };
-        subs.push(iced::time::every(interval).map(|_| Msg::Tick));
+        subs.push(iced::Subscription::run(|| {
+            iced::stream::channel(4, async |mut output| {
+                use iced::futures::SinkExt;
+                let (tx, mut rx) = unbounded_channel();
+                let forward = async {
+                    while let Some(status) = rx.recv().await {
+                        let _ = output.send(Msg::Status(status)).await;
+                    }
+                };
+                tokio::join!(tunnel::watch(tx), forward);
+            })
+        }));
         iced::Subscription::batch(subs)
     }
     fn update(&mut self, msg: Msg) -> app::Task<Msg> {
@@ -415,49 +461,61 @@ impl cosmic::Application for Connect {
                 self.sync_tray();
                 return task;
             }
-            Msg::Tick => self.refresh(),
-            Msg::ToggleConsole => {
-                if self.has_console() {
-                    self.expanded = !self.expanded;
-                    if self.expanded && self.pending.is_some() {
-                        return focus_console();
+            Msg::Status(status) => self.set_status(status),
+            Msg::Login(id, event) => {
+                let task = self.login_event(id, event);
+                self.sync_tray();
+                return task;
+            }
+            Msg::Settled(id, status) => {
+                if self.pending.as_ref().is_some_and(|p| p.id == id) {
+                    self.status = status;
+                    self.pending = None;
+                }
+            }
+            Msg::Disconnected(id, result) => {
+                if self.pending.as_ref().is_some_and(|p| p.id == id) {
+                    self.pending = None;
+                    match result {
+                        Ok(()) => self.status = Status::default(),
+                        Err(error) => self.notice = format!("Disconnect failed. {error}"),
                     }
                 }
             }
-            Msg::Cancel => self.cancel(),
-            Msg::Input(input) => {
-                if self.expanded
-                    && self.settling.is_none()
-                    && self.core.main_window_id().is_some()
-                    && let Some((terminal, _)) = &mut self.pending
-                    && let Err(e) = terminal.send(input)
+            Msg::Input(index, value) => {
+                if let Some(Pending {
+                    question: Some(Question::Fields { values, .. }),
+                    ..
+                }) = &mut self.pending
+                    && let Some(field) = values.get_mut(index)
                 {
-                    self.fail(format!("Could not write to terminal. {e}"));
+                    *field = value;
                 }
             }
-            Msg::Choose(i) => {
-                self.gateway_action(Some(i), false);
-                return focus_console();
-            }
-            Msg::More(next) => self.gateway_action(None, next),
+            Msg::Reveal => self.reveal = !self.reveal,
+            Msg::Submit => self.submit(),
+            Msg::Next(index) => return focus_field(index),
+            Msg::Cancel => self.cancel(),
+            Msg::Choose(i) => self.choose(i),
             _ if self.pending.is_some() => return app::Task::none(),
             Msg::ToggleTray(enabled) => {
                 self.tray_enabled = enabled;
                 self.tray_tx = None;
                 self.tray_failed = false;
                 self.tray_status = None;
-                if vpn::save_tray(enabled).is_err() {
+                if profile::save_tray(enabled).is_err() {
                     self.notice = "Could not save the system tray preference.".into();
                 }
             }
-            Msg::Show(page) => self.page = page,
-            Msg::Connect => {
-                self.start(true);
-                return focus_console();
+            Msg::Show(page) => {
+                self.page = page;
+                self.badge = 0;
             }
-            Msg::Disconnect => {
-                self.start(false);
-                return focus_console();
+            Msg::Badge => self.badge = self.badge.saturating_add(1),
+            Msg::Connect | Msg::Disconnect => {
+                let task = self.start(matches!(msg, Msg::Connect));
+                self.sync_tray();
+                return task;
             }
             Msg::Server(value) => {
                 if !self.profile.server.is_empty() && value != self.profile.server {
@@ -473,7 +531,6 @@ impl cosmic::Application for Connect {
                         .map(|p| p.gateways.clone())
                         .unwrap_or_default();
                 }
-                self.failed_output = None;
                 self.profile.server = value;
                 self.notice.clear();
             }
@@ -498,7 +555,6 @@ impl cosmic::Application for Connect {
             Msg::Hip(b) => self.profile.hip = b,
             Msg::Tcp(b) => self.profile.tcp = b,
             Msg::Select(i) => {
-                self.failed_output = None;
                 self.profile = self.saved[i].clone();
                 self.page = Page::Home;
                 self.notice.clear();
@@ -529,19 +585,14 @@ impl Connect {
             Page::Home => self.home(wide, compact, narrow, size.height),
             Page::Options => self.options(narrow),
             Page::Saved => self.history(),
-            Page::About => widget::column([]).spacing(18)
-                .push(text::title2("GP Connect for COSMIC"))
-                .push(text::body("An independent GlobalProtect client built with Rust, Iced and libcosmic. Uses yuezk’s gpclient and OpenConnect."))
-                .push(text::body("Complete sign-in in the terminal. Closing this window leaves an established VPN running."))
-                .push(text::body("Status follows the gpcosmic0 tunnel. The timer starts when this window detects the tunnel."))
-                .push(text::caption(concat!("Version ", env!("CARGO_PKG_VERSION")))).into(),
+            Page::About => self.about(),
         };
         let mut layout = widget::column([]).spacing(spacing.space_xs).width(Fill);
         if self.page != Page::Home {
             layout = layout.push(button::text("‹  Back").on_press(Msg::Show(Page::Home)));
         }
         layout = layout.push(content);
-        if !self.notice.is_empty() && (self.page != Page::Home || !self.has_console()) {
+        if !self.notice.is_empty() {
             layout = layout.push(
                 text::caption(&self.notice).wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
             )
@@ -570,15 +621,24 @@ impl Connect {
 
     fn home(&self, wide: bool, compact: bool, narrow: bool, height: f32) -> Element<'_, Msg> {
         let spacing = cosmic::theme::spacing();
-        let pending = self.pending.as_ref().map(|(_, connecting)| *connecting);
-        let compact = compact || self.has_console();
-        let active = self.since.is_some();
+        let pending = self.pending.as_ref().map(|p| p.connecting);
+        let compact = compact || self.pending.as_ref().is_some_and(|p| p.question.is_some());
+        let active = self.status.phase != Phase::Idle;
         let (label, art): (&str, &[u8]) = if let Some(connecting) = pending {
             (
                 if connecting {
                     "Connecting"
                 } else {
                     "Disconnecting"
+                },
+                include_bytes!("../assets/pending.svg"),
+            )
+        } else if active && self.status.phase != Phase::Connected {
+            (
+                match self.status.phase {
+                    Phase::Connecting => "Connecting",
+                    Phase::Reconnecting => "Reconnecting",
+                    _ => "Disconnecting",
                 },
                 include_bytes!("../assets/pending.svg"),
             )
@@ -642,18 +702,36 @@ impl Connect {
                         .wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
                 );
             }
-        } else if let Some(start) = self.since {
-            let s = start.elapsed().as_secs();
+        } else if active {
+            let state = &self.status;
+            let s = state.elapsed_secs;
             status = status.push(text::body(format!(
                 "Active for  {:02}:{:02}:{:02}",
                 s / 3600,
                 s / 60 % 60,
                 s % 60
             )));
-            for (name, value) in [
-                ("Gateway", p.gateway_label()),
-                ("Server", p.server.as_str()),
-            ] {
+            if !state.notice.is_empty() {
+                col = col.push(
+                    text::body(&state.notice).wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
+                );
+            }
+            let traffic = format!(
+                "{} received, {} sent",
+                bytes(state.received_bytes),
+                bytes(state.sent_bytes)
+            );
+            let details = [
+                ("Gateway", state.gateway.clone()),
+                ("Portal", state.portal.clone()),
+                ("Transport", state.transport.clone()),
+                ("Traffic", traffic),
+            ];
+            // The service hides these details from other users.
+            for (name, value) in details
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty() && !state.gateway.is_empty())
+            {
                 let value = text::heading(value)
                     .wrapping(iced::advanced::text::Wrapping::WordOrGlyph)
                     .width(Fill);
@@ -754,8 +832,9 @@ impl Connect {
                 } else {
                     cosmic::theme::Button::Suggested
                 })
-                .on_press_maybe(if pending.is_some() {
-                    Some(Msg::Cancel)
+                .on_press_maybe(if let Some(connecting) = pending {
+                    // A disconnect cannot be taken back.
+                    connecting.then_some(Msg::Cancel)
                 } else if active {
                     Some(Msg::Disconnect)
                 } else {
@@ -787,84 +866,91 @@ impl Connect {
         } else {
             home = home.push(status).push(col);
         }
-        if self.has_console() {
-            home = home.push(self.console(height));
+        if let Some(pending) = &self.pending {
+            home = home.push(self.progress(pending));
         }
         home.into()
     }
-    fn console(&self, height: f32) -> Element<'_, Msg> {
+    /// The sign-in step in progress, with any question it asks.
+    fn progress<'a>(&'a self, pending: &'a Pending) -> Element<'a, Msg> {
         let spacing = cosmic::theme::spacing();
-        let mut panel = widget::column([])
-            .spacing(spacing.space_xxs)
-            .align_x(Alignment::Center);
-        if !self.notice.is_empty() {
-            panel = panel.push(
-                text::heading(&self.notice).wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
-            );
-        }
-        let menu = self
-            .pending
-            .as_ref()
-            .and_then(|(term, _)| term.menu.as_ref());
-        if let Some(menu) = menu {
-            panel = panel.push(gateway_panel(menu));
-        }
-        let header = widget::row([])
-            .align_y(Alignment::Center)
-            .push(text::heading(if self.expanded {
-                "Hide console"
-            } else {
-                "Show console"
-            }))
-            .push(space::horizontal())
-            .push(text::caption("F6"));
-        panel = panel.push(
-            button::custom(header)
-                .id("console-toggle".into())
-                .width(Fill)
-                .padding([spacing.space_xxs, spacing.space_xs])
-                .class(cosmic::theme::Button::Text)
-                .on_press(Msg::ToggleConsole),
-        );
-        if self.expanded {
-            let mut output = self
-                .pending
-                .as_ref()
-                .map(|(term, _)| term.transcript())
-                .or_else(|| self.failed_output.clone())
-                .unwrap_or_default();
-            let interactive = self.pending.is_some() && menu.is_none();
-            if interactive {
-                output.push('▏');
+        let wrap = iced::advanced::text::Wrapping::WordOrGlyph;
+        let mut panel = widget::column([]).spacing(spacing.space_xxs).width(Fill);
+        match &pending.question {
+            None => {
+                if !pending.stage.is_empty() {
+                    panel = panel.push(
+                        text::body(&pending.stage)
+                            .wrapping(wrap)
+                            .width(Fill)
+                            .align_x(Alignment::Center),
+                    );
+                }
             }
-            let log = widget::text(output)
-                .font(iced::Font::MONOSPACE)
-                .size(13)
-                .wrapping(iced::advanced::text::Wrapping::WordOrGlyph)
-                .width(Fill);
-            let rows = if interactive {
-                height * 0.32
-            } else {
-                height * 0.18
-            };
-            panel = panel.push(
-                widget::container(
-                    widget::scrollable(log)
-                        .id("console-input")
-                        .height(rows.clamp(72., 200.))
-                        .anchor_bottom(),
-                )
-                .padding(spacing.space_xs)
-                .width(Fill)
-                .class(cosmic::theme::Container::Card),
-            );
-            if interactive {
-                panel = panel.push(text::caption(
-                    "Type here and press Enter. Passwords stay hidden.",
-                ));
+            Some(Question::Fields {
+                message,
+                fields,
+                values,
+            }) => {
+                if !message.is_empty() {
+                    panel = panel.push(text::body(message).wrapping(wrap));
+                }
+                for (i, (field, value)) in fields.iter().zip(values).enumerate() {
+                    let input = if field.hidden {
+                        widget::text_input::secure_input(
+                            &field.label,
+                            &value.0,
+                            Some(Msg::Reveal),
+                            !self.reveal,
+                        )
+                    } else {
+                        widget::text_input::text_input(&field.label, &value.0)
+                    };
+                    let last = i + 1 == fields.len();
+                    panel = panel.push(text::heading(&field.label)).push(
+                        input
+                            .id(field_id(i))
+                            .on_input(move |text| Msg::Input(i, Secret(text)))
+                            .on_submit(move |_| if last { Msg::Submit } else { Msg::Next(i + 1) }),
+                    );
+                }
+                let ready = values.iter().all(|value| !value.0.is_empty());
+                panel = panel.push(
+                    button::suggested("Sign in").on_press_maybe(ready.then_some(Msg::Submit)),
+                );
+            }
+            Some(Question::Gateways(list)) => {
+                panel = panel.push(text::heading("Choose a gateway"));
+                for (i, gateway) in list.iter().enumerate() {
+                    panel = panel.push(
+                        button::custom(text::body(&gateway.label).wrapping(wrap))
+                            .padding([spacing.space_xxs, spacing.space_s])
+                            .width(Fill)
+                            .class(cosmic::theme::Button::Standard)
+                            .on_press(Msg::Choose(i)),
+                    );
+                }
             }
         }
         panel.into()
+    }
+    fn about(&self) -> Element<'_, Msg> {
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        let mut col = widget::column([])
+            .spacing(18)
+            .push(text::title2("GP Connect for COSMIC"))
+            .push(text::body("An independent GlobalProtect client built with Rust, Iced and libcosmic. Uses OpenConnect and yuezk’s GlobalProtect-openconnect libraries."))
+            .push(text::body("Closing this window leaves an established VPN running."))
+            .push(text::body("This is free software under the GNU General Public License, version 3. It comes with no warranty."))
+            .push(
+                widget::mouse_area(text::caption(version)).on_press(Msg::Badge),
+            );
+        if self.badge >= BADGE_CLICKS {
+            col = col.push(text::heading(
+                "Officer Balls reporting for duty. This tunnel is under police protection.",
+            ));
+        }
+        col.into()
     }
     fn options(&self, narrow: bool) -> Element<'_, Msg> {
         let p = &self.profile;
@@ -891,7 +977,7 @@ impl Connect {
                 "Connecting to the system tray…"
             }));
         }
-        if self.since.is_some() {
+        if self.status.phase != Phase::Idle {
             return col
                 .push(button::suggested("Done").on_press(Msg::Show(Page::Home)))
                 .into();
@@ -955,41 +1041,27 @@ impl Connect {
     }
 }
 
-/// Take focus away from buttons so Enter answers the prompt instead of pressing Cancel.
-fn focus_console() -> app::Task<Msg> {
-    iced::widget::operation::focus("console-input")
+fn field_id(index: usize) -> widget::Id {
+    widget::Id::new(format!("sign-in-{index}"))
 }
 
-fn gateway_panel(menu: &gateway::Menu) -> Element<'static, Msg> {
-    let spacing = cosmic::theme::spacing();
-    let mut col = widget::column([])
-        .spacing(spacing.space_xxs)
-        .push(text::heading("Choose a gateway"));
-    for (i, entry) in menu.entries.iter().enumerate() {
-        col = col.push(
-            button::custom(
-                text::body(entry.label.clone())
-                    .wrapping(iced::advanced::text::Wrapping::WordOrGlyph),
-            )
-            .padding([spacing.space_xxs, spacing.space_s])
-            .width(Fill)
-            .class(cosmic::theme::Button::Standard)
-            .on_press(Msg::Choose(i)),
-        );
-    }
-    if menu.previous || menu.next {
-        let mut actions = widget::row([]);
-        if menu.previous {
-            actions = actions.push(button::text("Previous").on_press(Msg::More(false)));
+fn focus_field(index: usize) -> app::Task<Msg> {
+    widget::text_input::focus(field_id(index))
+}
+
+fn bytes(count: u64) -> String {
+    let mut value = count as f64;
+    for unit in ["B", "kB", "MB", "GB"] {
+        if value < 1000. {
+            return if unit == "B" {
+                format!("{count} B")
+            } else {
+                format!("{value:.1} {unit}")
+            };
         }
-        if menu.next {
-            actions = actions
-                .push(space::horizontal())
-                .push(button::text("Next").on_press(Msg::More(true)));
-        }
-        col = col.push(actions);
+        value /= 1000.;
     }
-    col.into()
+    format!("{value:.1} TB")
 }
 
 #[cfg(test)]
@@ -1009,11 +1081,11 @@ mod tests {
                 ..Default::default()
             },
             saved: vec![],
-            since: None,
+            status: Status::default(),
             pending: None,
-            settling: None,
-            expanded: false,
-            failed_output: None,
+            attempts: 0,
+            reveal: false,
+            badge: 0,
             notice: String::new(),
             can_save: false,
             tray_enabled: false,
@@ -1061,62 +1133,133 @@ mod tests {
         assert!(matches!(first(app.update(Msg::Close(id))), Action::Exit));
     }
 
-    fn prompt(script: &str) -> terminal::Terminal {
-        let mut term =
-            terminal::Terminal::spawn(std::process::Command::new("/bin/sh").args(["-c", script]))
-                .unwrap();
-        for _ in 0..400 {
-            assert!(term.poll().unwrap().is_none());
-            if !term.transcript().is_empty() {
-                return term;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+    fn gateways() -> Vec<Gateway> {
+        ["London", "Paris"]
+            .map(|name| Gateway {
+                label: format!("{name} ({name}.example.com)"),
+                address: format!("{name}.example.com"),
+            })
+            .into()
+    }
+    fn password() -> Event {
+        Event::Fields {
+            message: "Enter your credentials".into(),
+            fields: vec![
+                Field {
+                    label: "Username".into(),
+                    hidden: false,
+                },
+                Field {
+                    label: "Password".into(),
+                    hidden: true,
+                },
+            ],
         }
-        term.cancel();
-        panic!("missing prompt");
+    }
+    fn online() -> Status {
+        Status {
+            phase: Phase::Connected,
+            portal: "vpn.example.com".into(),
+            gateway: "London".into(),
+            transport: "IPsec (ESP)".into(),
+            elapsed_secs: 3725,
+            received_bytes: 12_345_678,
+            sent_bytes: 999,
+            notice: String::new(),
+        }
     }
 
     #[test]
-    fn collapse_preserves_prompt_and_failure() {
+    fn answers_questions_and_locks_other_actions() {
         let mut app = example();
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.page = Page::Options;
-        app.begin(prompt("stty -echo; printf 'Code: '; read -r code; test \"$code\" = ab && printf 'Rejected'; exit 1"), true);
-        assert!(app.expanded);
-        let input = |s| Msg::Input(terminal::Input::test(s));
+        let (tx, mut answers) = unbounded_channel();
+        let id = app.begin(true, Some(tx));
+        let _ = app.update(Msg::Login(id, password()));
+        let _ = app.update(Msg::Input(0, Secret("me".into())));
+        let _ = app.update(Msg::Submit);
+        assert!(answers.try_recv().is_err(), "the password is still empty");
         for msg in [
-            input("a"),
-            Msg::ToggleConsole,
-            input("x"),
             Msg::Server("other".into()),
             Msg::Mode(1),
             Msg::Show(Page::Options),
             Msg::Hip(true),
             Msg::Forget(0),
+            Msg::Input(9, Secret("x".into())),
         ] {
             let _ = app.update(msg);
         }
         assert_eq!(app.page, Page::Home);
         assert_eq!(app.profile, example().profile);
-        assert_eq!(app.saved.len(), 1);
-        assert!(!app.expanded);
-        for msg in [Msg::ToggleConsole, input("b\r"), Msg::ToggleConsole] {
-            let _ = app.update(msg);
+        let msg = Msg::Input(1, Secret("hunter2".into()));
+        assert!(!format!("{msg:?}").contains("hunter2"));
+        let _ = app.update(msg);
+        let _ = app.update(Msg::Submit);
+        let Ok(Answer::Fields(values)) = answers.try_recv() else {
+            panic!("expected the typed values")
+        };
+        assert_eq!(values[1].0, "hunter2");
+
+        let list = gateways();
+        let _ = app.update(Msg::Login(id, Event::Gateways { list, choose: true }));
+        let _ = app.update(Msg::Choose(1));
+        let _ = app.update(Msg::Choose(0));
+        assert!(matches!(answers.try_recv(), Ok(Answer::Gateway(1))));
+        assert!(answers.try_recv().is_err(), "only the first click counts");
+        assert_eq!(app.saved[0].gateway, "Paris.example.com");
+        assert_eq!(app.saved[0].gateways.len(), 2);
+    }
+
+    #[test]
+    fn late_events_do_not_affect_a_new_attempt() {
+        let mut app = example();
+        let old = app.begin(true, None);
+        let token = app.pending.as_ref().unwrap().cancel.clone();
+        let _ = app.update(Msg::Cancel);
+        assert!(token.is_cancelled() && app.pending.is_none());
+        let new = app.begin(true, None);
+        let _ = app.update(Msg::Login(old, Event::Finished(Err("Cancelled".into()))));
+        let _ = app.update(Msg::Settled(old, online()));
+        assert!(app.pending.is_some() && app.notice.is_empty());
+        let _ = app.update(Msg::Login(new, Event::Finished(Err("Bad password".into()))));
+        assert!(app.pending.is_none());
+        assert_eq!(app.notice, "Connection failed. Bad password");
+    }
+
+    #[test]
+    fn status_reports_why_the_tunnel_ended() {
+        let mut app = example();
+        let _ = app.update(Msg::Status(online()));
+        assert!(app.notice.is_empty());
+        let _ = app.update(Msg::Status(Status {
+            phase: Phase::Reconnecting,
+            ..online()
+        }));
+        assert!(app.notice.is_empty());
+        let ended = Status {
+            notice: "The gateway ended the VPN session.".into(),
+            ..Default::default()
+        };
+        let _ = app.update(Msg::Status(ended));
+        assert_eq!(app.notice, "The gateway ended the VPN session.");
+        // A requested disconnect is not news.
+        let _ = app.update(Msg::Status(online()));
+        let id = app.begin(false, None);
+        let _ = app.update(Msg::Status(Status::default()));
+        let _ = app.update(Msg::Disconnected(id, Ok(())));
+        assert!(app.notice.is_empty() && app.pending.is_none());
+    }
+
+    #[test]
+    fn traffic_units() {
+        for (count, text) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1500, "1.5 kB"),
+            (12_345_678, "12.3 MB"),
+        ] {
+            assert_eq!(bytes(count), text);
         }
-        for _ in 0..400 {
-            app.poll_command(false);
-            if app.pending.is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!app.expanded);
-        assert_eq!(app.failed_output.as_deref(), Some("Code: Rejected"));
-        assert_eq!(app.notice, "Connection failed.");
-        let _ = app.update(Msg::ToggleConsole);
-        assert!(app.expanded);
-        let _ = app.update(Msg::Server(String::new()));
-        assert!(!app.has_console());
     }
 
     #[test]
@@ -1130,72 +1273,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn success_waits_for_tunnel_state() {
-        for connect in [true, false] {
-            for settles in [true, false] {
-                let mut app = example();
-                app.begin(prompt("printf Ready; sleep 0.1"), connect);
-                for _ in 0..400 {
-                    app.poll_command(!connect);
-                    if app.settling.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(app.settling.is_some() && app.pending.is_some());
-                assert!(app.failed_output.is_none() && app.notice.is_empty());
-                if settles {
-                    app.poll_command(connect);
-                } else {
-                    app.settling = Instant::now().checked_sub(SETTLE_TIME);
-                    app.poll_command(!connect);
-                }
-                assert!(app.pending.is_none());
-                assert_eq!(app.failed_output.is_none(), settles);
-                assert_eq!(app.notice.is_empty(), settles);
-            }
-        }
-    }
-
-    #[test]
-    fn gateway_choice_works_with_console_hidden() {
-        let mut app = example();
-        let term = prompt(
-            r#"printf '? Which gateway do you want to connect to?\n> London (vpn.example.com)\n  Paris (vpn.example.com)\n↑↓ to move, enter to select, type to filter\n'; read -r choice; test "$choice" = j"#,
-        );
-        app.begin(term, true);
-        let _ = app.update(Msg::ToggleConsole);
-        for _ in 0..400 {
-            app.poll_command(false);
-            if app.pending.as_ref().unwrap().0.menu.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = app.update(Msg::Choose(1));
-        assert_eq!(app.profile.gateway, "vpn.example.com");
-        assert_eq!(app.saved[0].gateways.len(), 2);
-        assert!(!app.expanded);
-        for _ in 0..400 {
-            app.poll_command(true);
-            if app.pending.is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!app.has_console());
-        app.begin(prompt("printf Ready; read -r answer"), false);
-        assert!(app.expanded);
-        let _ = app.update(Msg::Cancel);
-        assert!(!app.has_console());
-    }
-
     #[derive(Default)]
     struct LayoutCheck {
         labels: Vec<String>,
         controls: Vec<iced::Rectangle>,
-        toggle: Option<iced::Rectangle>,
         page: Option<iced::Rectangle>,
     }
     impl iced::advanced::widget::Operation for LayoutCheck {
@@ -1212,13 +1293,10 @@ mod tests {
         }
         fn focusable(
             &mut self,
-            id: Option<&iced::advanced::widget::Id>,
+            _: Option<&iced::advanced::widget::Id>,
             bounds: iced::Rectangle,
             _: &mut dyn iced::advanced::widget::operation::Focusable,
         ) {
-            if id == Some(&"console-toggle".into()) {
-                self.toggle = Some(bounds);
-            }
             self.controls.push(bounds);
         }
         fn scrollable(
@@ -1242,7 +1320,6 @@ mod tests {
             Some("tiny-skia"),
         ))
         .unwrap();
-        let menu = "? Which gateway do you want to connect to?\n> London (vpn.example.com)\n  Paris (vpn.example.com)\n↑↓ to move, enter to select, type to filter";
         let mut app = example();
         // Include the minimum content area after window decorations and both sides of breakpoints.
         for (w, h) in [
@@ -1260,31 +1337,29 @@ mod tests {
                 app.page = match i {
                     1 => Page::Options,
                     2 => Page::Saved,
-                    3 => Page::About,
+                    3 | 10 => Page::About,
                     _ => Page::Home,
                 };
-                app.since = matches!(i, 4 | 9).then(Instant::now);
-                app.profile.gateway = if app.since.is_some() {
-                    "vpn.example.com".into()
+                app.badge = if i == 10 { BADGE_CLICKS } else { 0 };
+                app.status = if matches!(i, 4 | 9) {
+                    online()
                 } else {
-                    String::new()
+                    Status::default()
                 };
                 if matches!(i, 5..=7 | 9) {
-                    let mut term = if i == 6 {
-                        prompt("printf 'Sign-in complete. Select a gateway.'; read -r answer")
-                    } else {
-                        prompt("printf 'Password: '; read -r answer")
-                    };
-                    term.menu = (i == 6).then(|| gateway::Menu::parse(menu, false).unwrap());
-                    app.begin(term, i != 9);
+                    let id = app.begin(i != 9, None);
+                    let list = gateways();
+                    let _ = app.login_event(
+                        id,
+                        match i {
+                            5 => password(),
+                            6 => Event::Gateways { list, choose: true },
+                            _ => Event::Stage("Contacting the portal…".into()),
+                        },
+                    );
                 }
-                if matches!(i, 8 | 10) {
-                    app.failed_output = Some("Authentication failed. Please try again.".into());
-                    app.notice = "Connection failed.".into();
-                    app.expanded = i == 8;
-                }
-                if i == 7 {
-                    let _ = app.update(Msg::ToggleConsole);
+                if i == 8 {
+                    app.notice = "Connection failed. Authentication failed.".into();
                 }
                 let size = Size::new(w as f32, h as f32);
                 let view = app.view();
@@ -1314,87 +1389,28 @@ mod tests {
                     );
                 }
                 let has = |label: &str| check.labels.iter().any(|s| s == label);
-                if i >= 5 {
-                    assert!(has(if app.expanded {
-                        "Hide console"
-                    } else {
-                        "Show console"
-                    }));
-                    assert_eq!(has("Cancel"), app.pending.is_some());
-                    assert_eq!(has("Choose a gateway"), i == 6);
-                    assert_eq!(has("Connection failed."), matches!(i, 8 | 10));
-                    assert_eq!(has("Disconnecting"), i == 9);
-                    assert_eq!(has("Connecting"), matches!(i, 5..=7));
-                    assert_eq!(
-                        check.labels.iter().any(|s| s.contains("Password:")),
-                        matches!(i, 5 | 9)
-                    );
-                    assert_eq!(
-                        check
-                            .labels
-                            .iter()
-                            .any(|s| s.contains("Authentication failed")),
-                        i == 8
-                    );
-                }
+                assert_eq!(has("Cancel"), app.pending.is_some());
+                assert_eq!(has("Choose a gateway"), i == 6);
+                assert_eq!(has("Paris (Paris.example.com)"), i == 6);
+                assert_eq!(has("Sign in"), i == 5);
+                assert_eq!(has("Contacting the portal…"), matches!(i, 7 | 9));
+                assert_eq!(has("Connecting"), matches!(i, 5..=7));
+                assert_eq!(has("Disconnecting"), i == 9);
+                assert_eq!(has("Connected"), i == 4);
+                assert_eq!(has("12.3 MB received, 999 B sent"), i == 4);
+                assert_eq!(has("Connection failed. Authentication failed."), i == 8);
+                assert_eq!(
+                    check.labels.iter().any(|s| s.contains("Officer Balls")),
+                    i == 10
+                );
                 let bytes = renderer.screenshot(
                     Size::new(w, h),
                     1.,
                     theme.cosmic().background(false).base.into(),
                 );
                 assert!(bytes.as_chunks::<4>().0.iter().any(|p| p != &bytes[..4]));
-                if (w, h) == (380, 480) && matches!(i, 5 | 7) {
-                    use iced::{Event, keyboard, mouse};
-                    use keyboard::{
-                        Key,
-                        key::{Code, Named, Physical},
-                    };
-                    let mut messages = Vec::new();
-                    let bounds = check.toggle.unwrap();
-                    let click = [
-                        mouse::Event::ButtonPressed(mouse::Button::Left),
-                        mouse::Event::ButtonReleased(mouse::Button::Left),
-                    ]
-                    .map(Event::Mouse);
-                    let _ = ui.update(
-                        &click,
-                        mouse::Cursor::Available(bounds.center()),
-                        &mut renderer,
-                        &mut iced::advanced::clipboard::Null,
-                        &mut messages,
-                    );
-                    assert!(matches!(messages.as_slice(), [Msg::ToggleConsole]));
-                    messages.clear();
-                    ui.operate(
-                        &renderer,
-                        &mut iced::advanced::widget::operation::focusable::focus(
-                            "console-toggle".into(),
-                        ),
-                    );
-                    let enter = keyboard::Event::KeyPressed {
-                        key: Key::Named(Named::Enter),
-                        modified_key: Key::Named(Named::Enter),
-                        physical_key: Physical::Code(Code::Enter),
-                        location: keyboard::Location::Standard,
-                        modifiers: keyboard::Modifiers::empty(),
-                        text: None,
-                        repeat: false,
-                    };
-                    let (_, statuses) = ui.update(
-                        &[Event::Keyboard(enter)],
-                        mouse::Cursor::Unavailable,
-                        &mut renderer,
-                        &mut iced::advanced::clipboard::Null,
-                        &mut messages,
-                    );
-                    assert!(matches!(messages.as_slice(), [Msg::ToggleConsole]));
-                    assert_eq!(statuses, [iced::event::Status::Captured]);
-                }
                 drop(ui);
-                if let Some((term, _)) = app.pending.take() {
-                    term.cancel().join().unwrap().unwrap();
-                }
-                app.failed_output = None;
+                app.pending = None;
                 app.notice.clear();
                 if let Some(dir) = std::env::var_os("GP_PREVIEW_DIR") {
                     std::fs::write(

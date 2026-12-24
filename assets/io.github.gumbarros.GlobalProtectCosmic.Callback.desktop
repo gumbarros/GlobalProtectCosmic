@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GP Connect sign-in
+Exec=/usr/bin/globalprotect-cosmic %u
+Icon=io.github.gumbarros.GlobalProtectCosmic
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/globalprotectcallback;

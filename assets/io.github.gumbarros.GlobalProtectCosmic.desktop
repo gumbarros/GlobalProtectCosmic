@@ -6,4 +6,4 @@ Exec=/usr/bin/globalprotect-cosmic
 Icon=io.github.gumbarros.GlobalProtectCosmic
 Terminal=false
 Categories=Network;RemoteAccess;
-Keywords=VPN;GlobalProtect;gpclient;
+Keywords=VPN;GlobalProtect;

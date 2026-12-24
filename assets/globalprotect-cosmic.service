@@ -1,0 +1,16 @@
+[Unit]
+Description=GP Connect VPN tunnel
+After=network.target
+
+[Service]
+Type=dbus
+BusName=io.github.gumbarros.GlobalProtectCosmic
+ExecStart=/usr/libexec/globalprotect-cosmic/globalprotect-cosmic-service
+# Let the service restore routes and DNS before its helpers are stopped.
+KillMode=mixed
+TimeoutStopSec=20
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+LockPersonality=yes
+RestrictRealtime=yes
