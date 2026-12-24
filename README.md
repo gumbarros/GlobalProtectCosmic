@@ -79,3 +79,7 @@ To build the Debian package, install [cargo-deb](https://github.com/kornelski/ca
 ## Release
 
 Update `version` in `Cargo.toml` and `Cargo.lock`, commit, then push a matching tag such as `v0.1.0`. GitHub Actions builds the package and publishes it to GitHub Releases.
+
+## License
+
+[MIT](LICENSE)

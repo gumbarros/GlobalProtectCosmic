@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "GP Connect for COSMIC, a GlobalProtect VPN frontend"
 repository = "https://github.com/gumbarros/GlobalProtectCosmic"
+license = "MIT"
 
 [dependencies]
 libcosmic = { git = "https://github.com/pop-os/libcosmic" }
@@ -18,6 +19,7 @@ debug = 0
 
 [package.metadata.deb]
 maintainer = "gumbarros <gumbarros@users.noreply.github.com>"
+license-file = ["LICENSE", "0"]
 section = "net"
 extended-description = "Manage saved VPN servers, select a gateway and sign in through an embedded terminal. VPN connections require gpclient from globalprotect-openconnect."
 # Include the libraries loaded dynamically by the windowing and graphics backends.
